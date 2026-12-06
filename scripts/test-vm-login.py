@@ -113,6 +113,25 @@ class LoginRegression(unittest.TestCase):
         self.assertEqual(VM.password_control(dict(SCREEN, words=[actual]))["anchor"],
                          "in-field-Password-placeholder")
 
+    def test_ocr_passward_variant_still_locates_the_password_control(self):
+        # The uefi-luks-btrfs-small VM run OCR'd the small hint as "passward".
+        words = [dict(word, text="passward") if word["text"] == "password" else word
+                 for word in WORDS]
+        screen = dict(SCREEN, words=words, text="Live User Please enter passward")
+        control = VM.password_control(screen)
+        self.assertIsNotNone(control)
+        self.assertEqual(control["anchor"], "treeland-0.12.0-password-hint")
+        evidence = VM.greeter_evidence(screen, {"treeland": [{"pid": 1}]}, VM.LIVE_USER,
+                                       password_required=True)
+        self.assertTrue(evidence["ready"])
+        self.assertEqual(len(evidence["password_words"]), 1)
+
+    def test_password_label_tolerates_common_ocr_substitutions_only(self):
+        self.assertTrue(VM.is_password_label("passward"))
+        self.assertTrue(VM.is_password_label("passw0rd"))
+        self.assertFalse(VM.is_password_label("passages"))
+        self.assertFalse(VM.is_password_label("enter"))
+
     def test_getty_and_boot_messages_remain_rejected(self):
         session = {"treeland": [{"pid": 1}]}
         for text in ("localhost login:", "Started service Starting service Reached target"):

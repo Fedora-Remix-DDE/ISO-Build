@@ -18,6 +18,7 @@ import argparse
 import base64
 import contextlib
 from datetime import datetime, timezone
+import difflib
 import hashlib
 import io
 import json
@@ -152,6 +153,19 @@ def kvm_access_snapshot(phase, device="/dev/kvm"):
     return result
 
 
+def is_password_label(text):
+    """Recognize the password hint despite common Tesseract substitutions.
+
+    The greeter's small anti-aliased hint is regularly read as "passward"
+    (seen in the uefi-luks-btrfs-small VM run). Treat close variants of
+    "password" as the same label; other eight-letter words do not qualify.
+    """
+    word = re.sub(r"[^a-z0-9]", "", text.casefold())
+    if word == "password":
+        return True
+    return 7 <= len(word) <= 9 and difflib.SequenceMatcher(None, word, "password").ratio() >= 0.8
+
+
 def password_control(screen):
     """Locate the control, rather than Treeland's separate password hint.
 
@@ -170,7 +184,7 @@ def password_control(screen):
                      key=lambda w: w["left"])
         labels = [w["text"].casefold().strip(".,:;!?") for w in row]
         for index in range(len(row) - 2):
-            if labels[index:index + 3] != ["please", "enter", "password"]:
+            if labels[index:index + 2] != ["please", "enter"] or not is_password_label(labels[index + 2]):
                 continue
             hint = row[index:index + 3]
             left = min(w["left"] for w in hint)
@@ -185,10 +199,10 @@ def password_control(screen):
             if (control["width"] / 2 < control["center_x"] < screen["width"] - control["width"] / 2
                     and control["height"] < control["center_y"] < screen["height"] - control["height"]):
                 return control
-    # The real in-field placeholder has a capital P. A lone lowercase
-    # "password" may be an incompletely recognized hint and is not safe.
+    # The real in-field placeholder is capitalized. A lone lowercase token
+    # may be a fragment of the hint and is not safe to click.
     for word in words:
-        if word["text"].strip(".,:;!?") == "Password":
+        if word["text"].lstrip().startswith("P") and is_password_label(word["text"]):
             scale = word["width"] / 48
             if 0.75 <= scale <= 3:
                 return {"center_x": word["left"] + word["width"] / 2,
@@ -283,8 +297,7 @@ def greeter_evidence(screen, session, user, *, password_required=False):
                          r"Fedora\s+DDE\s+Remix\s+Live:\s+username", text, re.I)
     boot_console = (len(re.findall(r"\b(?:Starting|Started|Finished|Reached|Created|Listening)\b", text)) >= 3
                     and len(re.findall(r"\b(?:service|target|socket|slice)\b", text, re.I)) >= 3)
-    password_words = [w for w in screen["words"]
-                      if w["text"].casefold().strip(".,:;!?") == "password"]
+    password_words = [w for w in screen["words"] if is_password_label(w["text"])]
     control = password_control(screen)
     labels = [w["text"].casefold().strip(".,:") for w in screen["words"]]
     user_words = [w for w, label in zip(screen["words"], labels) if label == user.casefold()]
