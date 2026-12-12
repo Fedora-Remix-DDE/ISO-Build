@@ -29,6 +29,9 @@ NetworkManager
 kernel
 kernel-modules
 kernel-modules-extra
+iwlwifi-dvm-firmware
+iwlwifi-mld-firmware
+iwlwifi-mvm-firmware
 dracut
 dracut-live
 dracut-network
