@@ -57,6 +57,8 @@ jobs:
           [[ $installer_ref =~ ^[0-9a-f]{40}$ ]]
           printf 'Installer commit: %s\n' "$installer_ref"
           printf 'installer_ref=%s\n' "$installer_ref" >> "$GITHUB_OUTPUT"
+          printf 'Image version: %s\n' "$CONFIG_VERSION"
+          printf 'config_version=%s\n' "$CONFIG_VERSION" >> "$GITHUB_OUTPUT"
           printf 'iso_artifact=Fedora-DDE-Remix-%s-%s-%s\n' "$CONFIG_VERSION" "$TARGET_ARCH" "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
 
       - name: Prepare build directories
@@ -112,11 +114,13 @@ jobs:
         shell: bash
         env:
           INSTALLER_REF: ${{ steps.recipe.outputs.installer_ref }}
+          CONFIG_VERSION: ${{ steps.recipe.outputs.config_version }}
         run: |
           set -euo pipefail
           docker run --rm --privileged \
             --env FEDORA_DDE_ISO_BUILD=1 \
             --env INSTALLER_REF \
+            --env CONFIG_VERSION \
             --volume "$GITHUB_WORKSPACE:/workspace:ro" \
             --volume "$GITHUB_WORKSPACE/.build/installer:/installer:ro" \
             --volume "$GITHUB_WORKSPACE/.build/installer-rpms:/installer-rpms:ro" \

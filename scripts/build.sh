@@ -219,6 +219,7 @@ for path in ('/work/build-info.json', '/output/build-info.json'):
 PY
 
 config_top=/work/config-rpmbuild
+config_spec=$config_top/SPECS/fedora-dde-remix-config.spec
 config_source=/work/config-sources/fedora-dde-remix-config-$CONFIG_VERSION
 mkdir -p "$config_top"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS} "$config_source"/{config,scripts}
 install -m644 /workspace/LICENSE /workspace/README.md "$config_source/"
@@ -231,7 +232,8 @@ install -m755 /workspace/scripts/check-copr.py "$config_source/scripts/"
 install -m755 /workspace/scripts/check-desktop-assets.py "$config_source/scripts/"
 tar -C /work/config-sources -czf "$config_top/SOURCES/fedora-dde-remix-config-$CONFIG_VERSION.tar.gz" \
     "fedora-dde-remix-config-$CONFIG_VERSION"
-rpmbuild --define "_topdir $config_top" -ba /workspace/packaging/fedora-dde-remix-config.spec \
+sed "s/@CONFIG_VERSION@/$CONFIG_VERSION/" /workspace/packaging/fedora-dde-remix-config.spec.in > "$config_spec"
+rpmbuild --define "_topdir $config_top" -ba "$config_spec" \
     2>&1 | tee /output/logs/config-rpmbuild.log
 cp -a "$config_top"/RPMS/noarch/*.rpm /work/rpms/
 cp -a "$config_top"/SRPMS/*.rpm /output/rpms/

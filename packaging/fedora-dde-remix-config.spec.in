@@ -1,5 +1,5 @@
 Name:           fedora-dde-remix-config
-Version:        45.20261202.1
+Version:        @CONFIG_VERSION@
 Release:        1%{?dist}
 Summary:        Configuration for the Fedora Remix DDE Live ISO
 License:        GPL-3.0-or-later AND LicenseRef-Fedora-Logos
