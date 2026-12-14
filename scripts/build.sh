@@ -10,7 +10,6 @@ fi
 
 source /workspace/config/build.env
 [[ $FEDORA_RELEASE == 45 && $TARGET_ARCH == x86_64 ]]
-[[ $INSTALLER_REF =~ ^[0-9a-f]{40}$ ]]
 [[ $(rpm -E '%{fedora}') == "$FEDORA_RELEASE" && $(uname -m) == "$TARGET_ARCH" ]]
 [[ -d /installer/.git && -d /workspace/.git ]]
 mkdir -p /work/rpms /output/logs /output/rpms
@@ -31,8 +30,12 @@ rpm -q dde-desktop-comps | tee /output/comps-version.txt
 dnf -y install git rpm-build \
     lorax-lmc-novirt systemd-rpm-macros tar gzip python3 libselinux-utils fedora-remix-logos
 
-actual_ref=$(git -c safe.directory=/installer -C /installer rev-parse HEAD)
-[[ $actual_ref == "$INSTALLER_REF" ]]
+actual_ref=$(git -c safe.directory=/installer -C /installer rev-parse --verify HEAD)
+INSTALLER_REF=${INSTALLER_REF:-$actual_ref}
+if [[ ! $INSTALLER_REF =~ ^[0-9a-f]{40}$ || $actual_ref != "$INSTALLER_REF" ]]; then
+    printf 'Expected installer commit %s, found %s.\n' "$INSTALLER_REF" "$actual_ref" >&2
+    exit 2
+fi
 iso_ref=$(git -c safe.directory=/workspace -C /workspace rev-parse HEAD)
 export INSTALLER_REF FEDORA_RELEASE TARGET_ARCH CONFIG_VERSION iso_ref
 
@@ -89,12 +92,12 @@ PY
 )
 
 if [[ $installer_input_mode == source-build ]]; then
-    echo 'Building the pinned installer from source, including its RPM tests.'
+    printf 'Building installer %s from source, including its RPM tests.\n' "$INSTALLER_REF"
     dnf -y install cmake gcc-c++ ninja-build
     installer_top=/work/installer-rpmbuild
     mkdir -p "$installer_top"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
     git -c safe.directory=/installer -C /installer archive \
-        --format=tar --prefix=fedora-dde-installer-main/ HEAD |
+        --format=tar --prefix=fedora-dde-installer-main/ "$INSTALLER_REF" |
         gzip -n > "$installer_top/SOURCES/fedora-dde-installer-main.tar.gz"
     dnf -y builddep /installer/packaging/fedora-dde-installer.spec
     export CMAKE_BUILD_PARALLEL_LEVEL=2

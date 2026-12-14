@@ -238,19 +238,21 @@ run ID 和完整 ISO artifact 名称；`scenario` 默认 `all`，也可选一组
 记录，并允许继续收集独立的实际安装、分区和磁盘启动结果；任何桌面失败都会
 令总结果失败，不能据此认定正式验收通过。正常 compose 后的自动验收保持严格模式。
 
-`config/build.env` 固定安装器提交。工作流优先复用该提交已经通过完整构建和测试的
-安装器 CI artifact，同时核对源提交和固定 ZIP SHA-256；这项只读下载不把 GitHub
-令牌传入构建容器。若 artifact 已过期、不可访问或不适用于该提交，则从固定源码
-重新构建并测试 RPM。Fedora 与 COPR 软件包仍取自
-构建时启用的软件源，产物中的 RPM manifest 用来记录本次实际选择。
+每次 ISO 构建检出安装器 `main` 当时的最新提交。工作流使用这次检出的 SHA，
+并将其写入构建摘要和 `build-info.json`。工作流可以复用已登记的同一提交的 CI artifact，
+同时校验源提交和 ZIP SHA-256。其他提交从源码构建并运行 RPM 测试。Fedora 与 COPR
+软件包取自构建时的软件源，实际版本记录在产物的 RPM manifest 中。
 
-本地复现也应使用可丢弃的构建 VM。将本仓库挂载到 `/workspace:ro`，将固定
-提交的安装器 checkout 挂载到 `/installer:ro`，提供独立 `/work` 与 `/output`
-目录，在特权 `registry.fedoraproject.org/fedora:45` 容器中运行：
+本地构建使用可丢弃的构建 VM。将本仓库挂载到 `/workspace:ro`，将安装器 checkout
+挂载到 `/installer:ro`，提供独立 `/work` 与 `/output` 目录。构建脚本以安装器 checkout
+的 `HEAD` 为准。在特权 `registry.fedoraproject.org/fedora:45` 容器中运行以下命令。
 
 ```bash
 FEDORA_DDE_ISO_BUILD=1 bash /workspace/scripts/build.sh
 ```
+
+本地构建最新版时先检出安装器远端 `main`。复现指定镜像的安装器版本时，检出
+`build-info.json` 中的 `installer_commit`。可通过 `INSTALLER_REF` 传入该 SHA 进行校验。
 
 ## 维护范围
 

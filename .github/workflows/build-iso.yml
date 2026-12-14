@@ -39,23 +39,25 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Read pinned installer revision
+      - name: Check out the latest installer from main
+        uses: actions/checkout@v4
+        with:
+          repository: Fedora-Remix-DDE/fedora-dde-installer
+          ref: refs/heads/main
+          path: .build/installer
+          persist-credentials: false
+
+      - name: Record the installer revision and ISO artifact name
         id: recipe
         shell: bash
         run: |
           set -euo pipefail
           source config/build.env
-          [[ $INSTALLER_REF =~ ^[0-9a-f]{40}$ ]]
-          echo "installer_ref=$INSTALLER_REF" >> "$GITHUB_OUTPUT"
-          echo "iso_artifact=Fedora-DDE-Remix-$CONFIG_VERSION-x86_64-${{ github.run_number }}" >> "$GITHUB_OUTPUT"
-
-      - name: Check out the pinned installer
-        uses: actions/checkout@v4
-        with:
-          repository: Fedora-Remix-DDE/fedora-dde-installer
-          ref: ${{ steps.recipe.outputs.installer_ref }}
-          path: .build/installer
-          persist-credentials: false
+          installer_ref=$(git -C .build/installer rev-parse --verify HEAD)
+          [[ $installer_ref =~ ^[0-9a-f]{40}$ ]]
+          printf 'Installer commit: %s\n' "$installer_ref"
+          printf 'installer_ref=%s\n' "$installer_ref" >> "$GITHUB_OUTPUT"
+          printf 'iso_artifact=Fedora-DDE-Remix-%s-%s-%s\n' "$CONFIG_VERSION" "$TARGET_ARCH" "$GITHUB_RUN_NUMBER" >> "$GITHUB_OUTPUT"
 
       - name: Prepare build directories
         shell: bash
@@ -75,12 +77,12 @@ jobs:
         shell: bash
         env:
           GH_TOKEN: ${{ github.token }}
+          INSTALLER_REF: ${{ steps.recipe.outputs.installer_ref }}
         run: |
           set -euo pipefail
           mkdir -p .build/installer-rpms
-          source config/build.env
           if [[ $INSTALLER_REF != bd06acc59908771c726b907d65c92bc84b9f807d ]]; then
-            echo 'No verified artifact is pinned for this installer revision; building from source.'
+            echo 'No verified artifact matches this installer revision; building from source.'
             exit 0
           fi
           if ! artifact_source_ref=$(gh api repos/Fedora-Remix-DDE/fedora-dde-installer/actions/runs/46001067422 --jq .head_sha); then
@@ -108,10 +110,13 @@ jobs:
 
       - name: Build RPMs and compose the Live ISO
         shell: bash
+        env:
+          INSTALLER_REF: ${{ steps.recipe.outputs.installer_ref }}
         run: |
           set -euo pipefail
           docker run --rm --privileged \
             --env FEDORA_DDE_ISO_BUILD=1 \
+            --env INSTALLER_REF \
             --volume "$GITHUB_WORKSPACE:/workspace:ro" \
             --volume "$GITHUB_WORKSPACE/.build/installer:/installer:ro" \
             --volume "$GITHUB_WORKSPACE/.build/installer-rpms:/installer-rpms:ro" \
