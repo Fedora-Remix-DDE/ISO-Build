@@ -22,6 +22,7 @@ import difflib
 import hashlib
 import io
 import json
+from math import ceil
 import os
 from pathlib import Path
 import re
@@ -275,8 +276,9 @@ def password_pixels(path, control, baseline=None):
         for cursor in all_carets:
             cursor_columns.update(range(cursor["x"] - 1, cursor["x"] + cursor["width"] + 1))
         changed = {(x, y) for x, y in changed if x not in cursor_columns}
-    dots = sorted((c for c in components if 2 * scale <= c["width"] <= 10 * scale
-                   and 2 * scale <= c["height"] <= 10 * scale and c["pixels"] >= 3 * scale * scale
+    max_dot_size = ceil(10 * scale)
+    dots = sorted((c for c in components if 2 * scale <= c["width"] <= max_dot_size
+                   and 2 * scale <= c["height"] <= max_dot_size and c["pixels"] >= 3 * scale * scale
                    and 0.6 <= c["width"] / c["height"] <= 1.7), key=lambda c: c["x"])
     aligned = bool(dots) and (max(c["y"] for c in dots) - min(c["y"] for c in dots) <= 2 * scale
                              and max(c["height"] for c in dots) - min(c["height"] for c in dots) <= 2 * scale
@@ -1130,6 +1132,36 @@ printf 'Booted Live medium: %s\\n' "$device" &&
         reason = observations[-1]["reason"] if observations else "The graphical login deadline expired."
         raise Failure("DDM greeter unavailable before password entry: " + reason)
 
+    def confirm_password_with_space(self, control, evidence, save, deadline):
+        """Prove masked input when the greeter omits the empty caret."""
+        require(time.monotonic() < deadline, "No time remains to verify the password control.")
+        empty = self.screenshot("ddm-password-probe-empty")
+        evidence["probe_frames"] = []
+        self.qmp.key("spc", hold_time=100)
+        probe_deadline = min(deadline, time.monotonic() + 5)
+        while time.monotonic() < probe_deadline:
+            path = self.screenshot("ddm-password-probe-masked")
+            pixels = password_pixels(path, control, empty)
+            evidence["probe_frames"].append(dict(pixels, screenshot=str(path.relative_to(self.output))))
+            save()
+            if pixels["masked_characters"] == 1:
+                break
+            time.sleep(max(0, min(0.4, probe_deadline - time.monotonic())))
+        else:
+            raise Failure("The password field did not show a focused caret or masked space. No password was entered.")
+
+        self.qmp.key("backspace", hold_time=100)
+        while time.monotonic() < deadline:
+            path = self.screenshot("ddm-password-probe-cleared")
+            pixels = password_pixels(path, control, empty)
+            evidence["probe_frames"].append(dict(pixels, screenshot=str(path.relative_to(self.output))))
+            save()
+            if pixels["changed_non_cursor_pixels"] == 0:
+                evidence["focus_confirmation"] = "masked-space"
+                return path
+            time.sleep(max(0, min(0.4, deadline - time.monotonic())))
+        raise Failure("The password field did not clear after the masked space. No password was entered.")
+
     def submit_graphical_password(self, screen, control, password, deadline):
         require(control is not None, "No verified graphical password control was located.")
         require(deadline - time.monotonic() >= 30,
@@ -1137,7 +1169,7 @@ printf 'Booted Live medium: %s\\n' "$device" &&
         control = dict(control)
         evidence = {"control": control, "password_entries": 0, "submissions": 0,
                     "focus_frames": [], "masked_frames": [],
-                    "mask_analysis_role": "Diagnostic only; real DDM authentication and the desktop session remain required.",
+                    "mask_analysis_role": "The test password's mask count is diagnostic. DDM authentication and a real desktop session are required.",
                     "layout_source": "linuxdeepin/treeland@859a8c314f00947bc98168f46631ba10f9c7e6fa:src/plugins/lockscreen/qml/UserInput.qml"}
         evidence_path = self.output / "graphical-password-input.json"
 
@@ -1145,12 +1177,12 @@ printf 'Booted Live medium: %s\\n' "$device" &&
             evidence_path.write_text(json.dumps(evidence, indent=2) + "\n")
 
         self.qmp.click(control["center_x"], control["center_y"], screen["width"], screen["height"])
-        # Clear the disposable field before recording its empty baseline.
-        # No credentials are sent until the centered caret confirms focus.
+        # Clear the field and verify its focus before sending credentials.
         self.qmp.key("ctrl", "a", hold_time=100)
         self.qmp.key("backspace", hold_time=100)
         focus_deadline = min(deadline, time.monotonic() + 15)
-        while time.monotonic() < focus_deadline:
+        caret_deadline = min(focus_deadline, time.monotonic() + 2)
+        while time.monotonic() < caret_deadline:
             path = self.screenshot("ddm-password-focus")
             pixels = password_pixels(path, control)
             evidence["focus_frames"].append(dict(pixels, screenshot=str(path.relative_to(self.output))))
@@ -1161,11 +1193,13 @@ printf 'Booted Live medium: %s\\n' "$device" &&
                 # true. Its center refines the hint's glyph-based y estimate.
                 control["center_y"] = cursor["y"] + cursor["height"] / 2
                 baseline = path
-                evidence["empty_baseline_screenshot"] = str(path.relative_to(self.output))
+                evidence["focus_confirmation"] = "caret"
                 break
-            time.sleep(max(0, min(0.4, focus_deadline - time.monotonic())))
+            time.sleep(max(0, min(0.4, caret_deadline - time.monotonic())))
         else:
-            raise Failure("The password field did not show its focused empty cursor; no password was entered.")
+            baseline = self.confirm_password_with_space(control, evidence, save, focus_deadline)
+        evidence["empty_baseline_screenshot"] = str(baseline.relative_to(self.output))
+        save()
         # Slow only graphical credentials; GRUB and its proven input handshake
         # retain their original key timing. No password retry is permitted.
         self.qmp.type(password, hold_time=100)

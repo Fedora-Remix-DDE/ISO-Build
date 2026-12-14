@@ -191,9 +191,42 @@ class LoginRegression(unittest.TestCase):
     def test_no_focus_prevents_any_password_entry(self):
         vm = self.instance()
         vm.screenshot = mock.Mock(return_value=self.canvas("synthetic-no-focus.png", caret=False))
-        with self.assertRaisesRegex(VM.Failure, "no password was entered"):
+        with self.assertRaisesRegex(VM.Failure, "No password was entered"):
             vm.submit_graphical_password(SCREEN, self.control, VM.LIVE_PASSWORD, 200)
         vm.qmp.type.assert_not_called()
+
+    def test_masked_space_confirms_focus_when_empty_caret_is_missing(self):
+        vm = self.instance()
+        empty = self.canvas("empty-without-caret.png", caret=False)
+        space = self.output / "scaled-masked-space.png"
+        with Image.open(empty) as image:
+            ImageDraw.Draw(image).ellipse((814, 489, 822, 497), fill=(255, 255, 255))
+            image.save(space)
+        scale = 94 / 115
+        control = dict(self.control, scale=scale, width=220 * scale, height=30 * scale)
+        masked = self.canvas("test-password-mask.png", characters=8)
+        frames = {"ddm-password-probe-masked": space,
+                  "ddm-password-masked": masked, "ddm-password-submitted": masked}
+        vm.screenshot = mock.Mock(side_effect=lambda name: frames.get(name, empty))
+        result = vm.submit_graphical_password(SCREEN, control, VM.LIVE_PASSWORD, 200)
+        self.assertEqual(result["focus_confirmation"], "masked-space")
+        self.assertEqual(result["empty_baseline_screenshot"], empty.name)
+        vm.qmp.assert_has_calls([mock.call.key("spc", hold_time=100),
+                                 mock.call.key("backspace", hold_time=100),
+                                 mock.call.type(VM.LIVE_PASSWORD, hold_time=100)])
+        vm.qmp.type.assert_called_once_with(VM.LIVE_PASSWORD, hold_time=100)
+        self.assertEqual(result["submissions"], 1)
+
+    def test_uncleared_masked_space_prevents_password_entry(self):
+        vm = self.instance()
+        empty = self.canvas("empty-without-caret.png", caret=False)
+        space = self.canvas("masked-space.png", characters=1, caret=False)
+        vm.screenshot = mock.Mock(side_effect=lambda name: space if name in
+                                  ("ddm-password-probe-masked", "ddm-password-probe-cleared") else empty)
+        with self.assertRaisesRegex(VM.Failure, "did not clear after the masked space"):
+            vm.submit_graphical_password(SCREEN, self.control, VM.LIVE_PASSWORD, 200)
+        vm.qmp.type.assert_not_called()
+        self.assertFalse(any(c.args == ("ret",) for c in vm.qmp.key.call_args_list))
 
     def test_password_submission_alone_cannot_pass_login(self):
         vm = self.instance()
