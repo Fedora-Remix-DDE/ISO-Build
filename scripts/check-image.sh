@@ -210,6 +210,8 @@ for relative in ('usr/bin/systemd-cryptsetup',
 names = {line.split('\t')[0] for line in included.decode().splitlines()}
 required = {'dde-desktop-comps', 'ddm', 'dde-session', 'dde-shell', 'treeland',
             'fedora-dde-installer', 'fedora-dde-remix-config', 'kernel-core',
+            'alsa-firmware', 'alsa-sof-firmware', 'alsa-tools-firmware', 'alsa-ucm',
+            'cirrus-audio-firmware', 'intel-audio-firmware', 'intel-vsc-firmware', 'microcode_ctl',
             'iwlwifi-dvm-firmware', 'iwlwifi-mld-firmware', 'iwlwifi-mvm-firmware',
             'dracut-live', 'dracut-config-rescue', 'isomd5sum', 'grub2-pc-modules', 'grub2-efi-x64-cdboot',
             'ddm-selinux', 'dde-daemon-selinux', 'dde-api-selinux', 'deepin-system-monitor-selinux',

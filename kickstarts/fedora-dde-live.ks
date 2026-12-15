@@ -29,6 +29,14 @@ NetworkManager
 kernel
 kernel-modules
 kernel-modules-extra
+alsa-firmware
+alsa-sof-firmware
+alsa-tools-firmware
+alsa-ucm
+cirrus-audio-firmware
+intel-audio-firmware
+intel-vsc-firmware
+microcode_ctl
 iwlwifi-dvm-firmware
 iwlwifi-mld-firmware
 iwlwifi-mvm-firmware
