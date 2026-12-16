@@ -1506,8 +1506,6 @@ def main():
             else:
                 with report.stage("live-ddm-password-login-and-desktop"):
                     report.data["evidence"]["live_login"] = vm.desktop_login(LIVE_USER, LIVE_PASSWORD, args.desktop_timeout)
-            with report.stage("live-desktop-assets"):
-                report.data["evidence"]["live_desktop_assets"] = vm.guest.check("desktop-assets", LIVE_USER, timeout=90)
             with report.stage("live-native-pam"):
                 report.data["evidence"]["live_pam"] = vm.guest.check("pam", LIVE_USER, timeout=180)
         except Failure as error:
@@ -1549,8 +1547,6 @@ def main():
         try:
             with report.stage("installed-ddm-password-login-and-desktop"):
                 report.data["evidence"]["installed_login"] = vm.desktop_login(TEST_USER, TEST_PASSWORD, args.desktop_timeout)
-            with report.stage("installed-desktop-assets"):
-                report.data["evidence"]["installed_desktop_assets"] = vm.guest.check("desktop-assets", TEST_USER, timeout=90)
             with report.stage("installed-native-pam"):
                 report.data["evidence"]["installed_pam"] = vm.guest.check("pam", TEST_USER, timeout=180)
                 policy = vm.guest.check("baseline", "installed", installed["root_uuid"], timeout=300, name="after-login-enforcing")

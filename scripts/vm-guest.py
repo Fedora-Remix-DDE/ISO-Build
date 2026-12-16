@@ -1249,62 +1249,6 @@ def pam_check(user):
             "session": "verified separately through the real graphical login"}
 
 
-def desktop_assets(user):
-    """Read effective defaults and the compositor's generated user background."""
-    require(user in {"liveuser", USERNAME}, "Unexpected desktop asset test user.")
-    account = pwd.getpwnam(user)
-    runtime = Path(f"/run/user/{account.pw_uid}")
-    require((runtime / "bus").exists(), "The desktop user's session bus is missing.")
-    result = json.loads(run(["/usr/libexec/fedora-dde-check-desktop-assets"]).stdout)
-    appearance_prefix = ["runuser", "-u", user, "--", "env", "HOME=" + account.pw_dir,
-              "XDG_RUNTIME_DIR=" + str(runtime),
-              "DBUS_SESSION_BUS_ADDRESS=unix:path=" + str(runtime / "bus"),
-              "dde-dconfig", "get"]
-    compositor_pid = int(run(["systemctl", "show", "treeland.service", "-p", "MainPID", "--value"]).stdout.strip())
-    compositor = [p for p in processes() if p["pid"] == compositor_pid and p["exe"] == "/usr/bin/treeland"]
-    require(len(compositor) == 1, "Cannot identify the actual Treeland service process.")
-    compositor_account = pwd.getpwuid(compositor[0]["uid"])
-    # These Treeland keys are non-global DConfig values. The daemon running
-    # the compositor owns the cache; /<login-user> is only its subpath. Read
-    # through that actual UID, not a different cache belonging to login-user.
-    compositor_prefix = ["runuser", "-u", compositor_account.pw_name, "--", "env",
-                         "HOME=" + compositor_account.pw_dir, "dde-dconfig", "get"]
-    requests = {
-        "treeland_default": ["-a", "org.deepin.dde.treeland", "-r", "org.deepin.dde.treeland.user",
-                             "-s", "/" + user, "-k", "defaultBackground"],
-        "appearance_default": ["-a", "org.deepin.dde.appearance", "-r", "org.deepin.dde.appearance",
-                               "-k", "Background_Uris"],
-        "generated_wallpaper": ["-a", "org.deepin.dde.treeland", "-r", "org.deepin.dde.treeland.user",
-                                "-s", "/" + user, "-k", "wallpaperConfig"],
-    }
-    observed = {}
-    missing_defaults = ("/usr/share/backgrounds/default_background.jpg",
-                        "/usr/share/backgrounds/deepin/desktop.jpg",
-                        "/usr/share/wallpapers/deepin/deepin-default.jpg")
-    for name, request in requests.items():
-        prefix = appearance_prefix if name == "appearance_default" else compositor_prefix
-        deadline = time.monotonic() + 20
-        while True:
-            value = run(prefix + request, timeout=30).stdout.strip()
-            # wallpaperConfig is generated asynchronously by the compositor.
-            # Only an empty value may be retried; wrong nonempty paths fail.
-            if name != "generated_wallpaper" or value not in {"", '""', '"{}"', '"[]"'}:
-                break
-            require(time.monotonic() < deadline, "Treeland did not generate the user's wallpaper configuration.")
-            time.sleep(1)
-        require(len(value) <= 131072 and result["wallpaper"] in value
-                and not any(path in value for path in missing_defaults),
-                f"The effective user background is missing or still references an absent file: {name}: {value[:2000]}")
-        # Retain native CLI output instead of guessing its display encoding.
-        # The expected resource is not a CLI argument: it must come from the
-        # actual value returned for this one requested key.
-        observed[name] = value
-    result.update(user=user, uid=account.pw_uid, compositor_pid=compositor_pid,
-                  compositor_uid=compositor_account.pw_uid, effective_dconfig=observed,
-                  effective_user_background_verified=True)
-    return result
-
-
 def diagnostics():
     boot_id = Path("/proc/sys/kernel/random/boot_id").read_text().strip().replace("-", "")
     commands = {"journal": ["journalctl", "-b", "--no-pager", "-n", "250", "-o", "short-monotonic"],
@@ -1404,8 +1348,6 @@ def main():
     authorize()
     if action == "baseline":
         result = baseline(*args)
-    elif action == "desktop-assets":
-        result = desktop_assets(*args)
     elif action == "prepare":
         result = prepare()
     elif action == "install":

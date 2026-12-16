@@ -1,8 +1,8 @@
 #!/usr/bin/python3
 """Verify packaged desktop defaults and their actual Fedora-owned resources.
 
-This is a read-only structural check. The VM separately checks effective user
-DConfig values, generated wallpaper configuration and actual rendered frames.
+This read-only check covers system defaults. The VM separately checks the
+desktop session and rendered frames.
 """
 
 import argparse

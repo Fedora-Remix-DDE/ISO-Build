@@ -134,9 +134,8 @@ ESP 新建和复用至少 600 MiB。单独的 `/boot` 至少 2560 MiB。明文�
 
 45.20261127.2 使用 `desktop-backgrounds-basic` 提供的 JPEG 壁纸和
 `fedora-remix-logos` 的 Remix 标识。配置 RPM 管理 Treeland、appearance DConfig、
-GSettings 的默认路径以及 DSysInfo 的 `distribution.info`；镜像检查会读取实际文件、
-RPM 所有者及编译后的 GSettings 默认值，VM 在真实登录后继续核对用户的有效 DConfig。
-新默认值不重置已有用户的自选壁纸。
+GSettings 的默认路径以及 DSysInfo 的 `distribution.info`。镜像和虚拟机的壁纸检查
+仅核对系统资源文件、RPM 归属和打包的默认配置，不读取或重置用户的自选壁纸。
 
 系统通用图形资源由 `generic-logos` 提供。正式 `deepin-desktop-base` 自
 `2026.10.28-2.fc45` 起依赖虚拟包 `system-logos`，配方可在保留组内软件的情况下
