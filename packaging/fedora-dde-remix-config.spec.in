@@ -3,7 +3,7 @@ Version:        @CONFIG_VERSION@
 Release:        1%{?dist}
 Summary:        Configuration for the Fedora Remix DDE Live ISO
 License:        GPL-3.0-or-later AND LicenseRef-Fedora-Logos
-URL:            https://github.com/Fedora-DDE-Remix/ISO-Build
+URL:            https://github.com/Fedora-Remix-DDE/ISO-Build
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 BuildRequires:  systemd-rpm-macros

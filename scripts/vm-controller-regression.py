@@ -10,6 +10,7 @@ import errno
 import importlib.util
 import json
 import os
+import runpy
 from pathlib import Path
 import shlex
 import signal
@@ -30,6 +31,16 @@ SPEC.loader.exec_module(CONTROLLER)
 
 
 class ControllerRegression(unittest.TestCase):
+    def test_disposable_guest_contract(self):
+        guest = runpy.run_path(str(ROOT / "vm-guest.py"))
+        self.assertEqual(set(CONTROLLER.SCENARIOS), guest["SCENARIOS"])
+        for scenario in CONTROLLER.SCENARIOS:
+            self.assertEqual(CONTROLLER.disk_bytes(scenario), guest["disk_bytes"](scenario))
+        self.assertEqual(CONTROLLER.TEST_USER, guest["USERNAME"])
+        self.assertEqual(CONTROLLER.TEST_PASSWORD, guest["PASSWORD"])
+        self.assertEqual(CONTROLLER.CRYPT_PASSWORD, guest["CRYPT_PASSWORD"])
+
+
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)

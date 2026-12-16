@@ -101,8 +101,7 @@ def activate(application):
 
 def main():
     if (pwd.getpwuid(os.getuid()).pw_name != "liveuser"
-            or "rd.live.image" not in Path("/proc/cmdline").read_text().split()
-            or Path("/etc/fedora-dde-installer-target").exists()):
+            or "rd.live.image" not in Path("/proc/cmdline").read_text().split()):
         return 0
     application = Gtk.Application(application_id="org.fedoradde.LiveWelcome")
     application.connect("activate", activate)

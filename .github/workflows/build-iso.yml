@@ -32,6 +32,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     outputs:
+      installer-ref: ${{ steps.recipe.outputs.installer_ref }}
       iso-artifact: ${{ steps.recipe.outputs.iso_artifact }}
     steps:
       - name: Check out ISO recipe
@@ -75,41 +76,6 @@ jobs:
           docker image inspect registry.fedoraproject.org/fedora:45 \
             --format '{{json .RepoDigests}}' > artifacts/container-image.json
 
-      - name: Reuse the verified installer CI artifact when available
-        shell: bash
-        env:
-          GH_TOKEN: ${{ github.token }}
-          INSTALLER_REF: ${{ steps.recipe.outputs.installer_ref }}
-        run: |
-          set -euo pipefail
-          mkdir -p .build/installer-rpms
-          if [[ $INSTALLER_REF != bd06acc59908771c726b907d65c92bc84b9f807d ]]; then
-            echo 'No verified artifact matches this installer revision; building from source.'
-            exit 0
-          fi
-          if ! artifact_source_ref=$(gh api repos/Fedora-Remix-DDE/fedora-dde-installer/actions/runs/46001067422 --jq .head_sha); then
-            echo 'Installer CI metadata is unavailable; building from source.'
-            exit 0
-          fi
-          if [[ $artifact_source_ref != "$INSTALLER_REF" ]]; then
-            echo 'Installer CI revision differs; building from source.'
-            exit 0
-          fi
-          if ! gh api repos/Fedora-Remix-DDE/fedora-dde-installer/actions/artifacts/15198317588/zip > .build/installer-input.zip; then
-            echo 'Installer artifact is unavailable or expired; building from source.'
-            exit 0
-          fi
-          echo '4f74da31a87cc93bdd5285d4ce15fb6033f5683d77bb5e0ae670c4441778098f  .build/installer-input.zip' | sha256sum --check --strict
-          unzip -q .build/installer-input.zip -d .build/installer-rpms
-          python3 - <<'PY'
-          import json
-          from pathlib import Path
-          data = {'schema': 1, 'commit': 'bd06acc59908771c726b907d65c92bc84b9f807d',
-                  'run_id': 46001067422, 'artifact_id': 15198317588,
-                  'sha256': '4f74da31a87cc93bdd5285d4ce15fb6033f5683d77bb5e0ae670c4441778098f'}
-          Path('.build/installer-rpms/verified-input.json').write_text(json.dumps(data, indent=2) + '\n')
-          PY
-
       - name: Build RPMs and compose the Live ISO
         shell: bash
         env:
@@ -123,7 +89,6 @@ jobs:
             --env CONFIG_VERSION \
             --volume "$GITHUB_WORKSPACE:/workspace:ro" \
             --volume "$GITHUB_WORKSPACE/.build/installer:/installer:ro" \
-            --volume "$GITHUB_WORKSPACE/.build/installer-rpms:/installer-rpms:ro" \
             --volume "$RUNNER_TEMP/fedora-dde-iso-work:/work" \
             --volume "$GITHUB_WORKSPACE/artifacts:/output" \
             registry.fedoraproject.org/fedora:45 \
@@ -180,8 +145,8 @@ jobs:
             echo '- SELinux: Enforcing in the Live image and installed system'
             echo '- PAM: native Fedora configuration supplied by the maintainer DDM package'
             echo '- Live boots into DDE automatically and displays the installation welcome page'
-            echo '- Desktop: maintainer comps RPM, then `dnf group install dde-desktop`'
-            echo '- Installer revision: `${{ steps.recipe.outputs.installer_ref }}`'
+            echo '- Desktop group installed from maintainer comps RPM: dde-desktop'
+            echo '- Installer revision: ${{ steps.recipe.outputs.installer_ref }}'
             echo '- Release verification: the following VM job must pass a real installation and disk boot'
             echo
             if compgen -G 'artifacts/*.iso' > /dev/null; then
@@ -197,6 +162,7 @@ jobs:
     needs: compose
     uses: ./.github/workflows/test-install.yml
     with:
+      installer-ref: ${{ needs.compose.outputs.installer-ref }}
       iso-run-id: ${{ github.run_id }}
       iso-artifact-name: ${{ needs.compose.outputs.iso-artifact }}
       scenario: uefi-luks-btrfs-small
@@ -207,6 +173,7 @@ jobs:
     needs: [compose, canary]
     uses: ./.github/workflows/test-install.yml
     with:
+      installer-ref: ${{ needs.compose.outputs.installer-ref }}
       iso-run-id: ${{ github.run_id }}
       iso-artifact-name: ${{ needs.compose.outputs.iso-artifact }}
       scenario: remaining

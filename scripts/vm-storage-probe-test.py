@@ -43,7 +43,7 @@ class StorageEvidenceRegression(unittest.TestCase):
         self.enterContext(contextlib.redirect_stdout(self.output))
         device = self.root.stat().st_dev
         self.number = f"{os.major(device)}:{os.minor(device)}"
-        self.state = {"phase": "finalizing", "target": "/target", "owned_mounts": [],
+        self.state = {"phase": "finalizing", "target": VM.TARGET, "owned_mounts": [],
                       "encrypted_root": {"name": "luks-" + LUKS_UUID, "mapper": MAPPER,
                           "device": "/dev/vda3", "uuid": LUKS_UUID, "filesystem_uuid": INNER_UUID,
                           "fstype": "btrfs", "unexpected_password": "DO-NOT-EXPORT"},
@@ -63,7 +63,7 @@ class StorageEvidenceRegression(unittest.TestCase):
         (path / "ns/mnt").symlink_to(namespace)
         (path / "fd").mkdir()
         (path / "mountinfo").write_text(
-            f"33 20 {self.number} /root /target rw shared:7 - btrfs {MAPPER} rw,subvolid=256\n")
+            f"33 20 {self.number} /root {VM.TARGET} rw shared:7 - btrfs {MAPPER} rw,subvolid=256\n")
         (path / "comm").write_text("metadata-holder\n")
         (path / "cgroup").write_text("0::/system.slice/example.service\n")
         held = self.root / "held-file"
@@ -71,6 +71,45 @@ class StorageEvidenceRegression(unittest.TestCase):
         for name in ("root", "cwd", "exe", "fd/7"):
             (path / name).symlink_to(held)
         return path
+
+    def test_failed_install_finds_anaconda_physical_root_before_final_observation(self):
+        VM.record_session("installing")
+        (self.proc / "self").mkdir()
+        (self.proc / "self/mountinfo").write_text(
+            f"33 20 {self.number} /root /mnt/sysimage rw - btrfs {MAPPER} rw\n")
+        probe = self.probe()
+        with mock.patch.object(probe, "command"):
+            result = probe.collect()
+        self.assertTrue(result["collection_complete"], result["errors"])
+        self.assertEqual(result["installation"]["phase"], "installing")
+        self.assertEqual(result["installation"]["mount_identity"]["source"], MAPPER)
+        self.assertIn(MAPPER, result["canonical_sources"])
+
+    def test_session_record_keeps_only_observed_storage(self):
+        VM.record_session("succeeded", dict(mounts=[], encrypted_root=None, password="DO-NOT-EXPORT"))
+        self.assertEqual(json.loads(self.state_path.read_text()), {
+            "target": "/mnt/sysroot", "phase": "succeeded", "mounts": [], "encrypted_root": None})
+
+    def test_encrypted_parent_must_be_a_guest_partition(self):
+        info = {"source": MAPPER + "[/root]", "fstype": "btrfs", "uuid": INNER_UUID}
+        part = {"path": "/dev/vda3", "fstype": "crypto_LUKS", "uuid": LUKS_UUID}
+        node = {"fstype": "btrfs", "children": [part]}
+        with mock.patch.object(VM, "run") as run:
+            run.return_value.stdout = json.dumps({"blockdevices": [node]})
+            self.assertEqual(VM.encrypted_device(info)["uuid"], LUKS_UUID)
+            self.assertIn("--tree", run.call_args.args[0])
+            for path in ("/dev/vdb1", "/dev/vda"):
+                part["path"] = path
+                run.return_value.stdout = json.dumps({"blockdevices": [node]})
+                with self.assertRaisesRegex(RuntimeError, "VM disk"):
+                    VM.encrypted_device(info)
+
+    def test_wrong_partition_table_fails(self):
+        with mock.patch.object(VM, "run") as run:
+            run.return_value.stdout = "gpt\n"
+            self.assertEqual(VM.check_table("bios-ext4"), "gpt")
+            with self.assertRaisesRegex(RuntimeError, "Expected dos"):
+                VM.check_table("bios-mbr-ext4")
 
     def test_mountinfo_unescapes_paths_and_keeps_btrfs_virtual_device_and_propagation(self):
         parsed = VM.storage_mountinfo(
@@ -218,21 +257,17 @@ class StorageEvidenceRegression(unittest.TestCase):
         self.assertEqual(stat.S_IMODE((self.runtime / VM.STORAGE_EVIDENCE_NAME).stat().st_mode), 0o600)
 
     def test_collector_exception_never_changes_original_backend_failure(self):
-        with mock.patch.object(VM.sys, "argv", ["guest.py", "stage", "finalize"]), \
+        with mock.patch.object(VM.sys, "argv", ["guest.py", "install"]), \
                 mock.patch.object(VM, "authorize"), \
-                mock.patch.object(VM, "run_backend", return_value=subprocess.CompletedProcess([], 5)), \
+                mock.patch.object(VM, "install", side_effect=RuntimeError("Anaconda failed")), \
                 mock.patch.object(VM, "capture_storage_cleanup_failure", side_effect=OSError("diagnostic failed")):
-            with self.assertRaisesRegex(RuntimeError, r"Actual installer backend finalize failed \(5\)"):
+            with self.assertRaisesRegex(RuntimeError, "Anaconda failed"):
                 VM.main()
 
     def test_successful_finalize_does_not_run_probe(self):
-        namespace = Path("/proc/self/ns/mnt").stat()
-        self.state.update(phase="finalized", mount_namespace={"device": namespace.st_dev,
-                                                            "inode": namespace.st_ino})
-        self.state_path.write_text(json.dumps(self.state))
-        with mock.patch.object(VM.sys, "argv", ["guest.py", "stage", "finalize"]), \
+        with mock.patch.object(VM.sys, "argv", ["guest.py", "install"]), \
                 mock.patch.object(VM, "authorize"), \
-                mock.patch.object(VM, "run_backend", return_value=subprocess.CompletedProcess([], 0)), \
+                mock.patch.object(VM, "install", return_value={"state": "succeeded"}), \
                 mock.patch.object(VM, "capture_storage_cleanup_failure") as capture:
             VM.main()
         capture.assert_not_called()

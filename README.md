@@ -5,7 +5,7 @@
 > 本项目与 Fedora Project 或 Red Hat 无隶属或背书关系。
 
 此仓库构建 **Fedora 45 / x86_64 的传统可写系统 Live ISO**。安装器采用
-`Fedora-DDE-Remix/fedora-dde-installer`，在当前 Live 会话内完成安装、用户、
+`Fedora-Remix-DDE/fedora-dde-installer`，在当前 Live 会话内完成安装、用户、
 密码、时区和键盘配置，由用户决定何时重启。
 
 **镜像版本按构建开始时的北京时间生成，格式为 `45.YYYYMMDD`。Live 环境和安装后的系统都预装 Firefox、Noto Sans CJK、Noto Color Emoji 和 Noto Sans Mono。安装器更新了分区布局、安装进度和账户配置进度。**
@@ -14,19 +14,19 @@
 [查看小盘加密安装记录](https://github.com/Fedora-Remix-DDE/ISO-Build/actions/runs/46826120560/job/143288048039)。
 
 45.20261201.1 使用 Fedora BGRT/Spinner 开机动画。
-[下载 45.20261201.1 ISO](https://github.com/Fedora-DDE-Remix/ISO-Build/actions/runs/46549434587/artifacts/15441543552) ·
+[下载 45.20261201.1 ISO](https://github.com/Fedora-Remix-DDE/ISO-Build/actions/runs/46549434587/artifacts/15441543552) ·
 [查看验证记录](VALIDATION-45.20261201.1.md)。
 
 45.20261201 的 Live 启动后会自动显示安装欢迎页。
-[下载 45.20261201 ISO](https://github.com/Fedora-DDE-Remix/ISO-Build/actions/runs/46481703464/artifacts/15409388816) ·
+[下载 45.20261201 ISO](https://github.com/Fedora-Remix-DDE/ISO-Build/actions/runs/46481703464/artifacts/15409388816) ·
 [查看验证记录](VALIDATION-45.20261201.md)。
 
 上一版 45.20261130 使用维护者正式 COPR 仓库更新的 DDE 软件组。
-[下载 45.20261130 ISO](https://github.com/Fedora-DDE-Remix/ISO-Build/actions/runs/46417603665/artifacts/15378154723) ·
+[下载 45.20261130 ISO](https://github.com/Fedora-Remix-DDE/ISO-Build/actions/runs/46417603665/artifacts/15378154723) ·
 [查看验证记录](VALIDATION-45.20261130.md)。
 
 `.5` 已完成同一镜像的九组实际安装测试和本机 16 GB LUKS2 图形向导验收。
-[下载上一版 ISO](https://github.com/Fedora-DDE-Remix/ISO-Build/actions/runs/46255752296/artifacts/15308448589)。
+[下载上一版 ISO](https://github.com/Fedora-Remix-DDE/ISO-Build/actions/runs/46255752296/artifacts/15308448589)。
 [查看 `.5` 的验证报告](VALIDATION-45.20261127.5.md)。
 
 本机 KVM 复测发现 `.4` 的默认 GRUB 介质自检缺少 initrd 中的 `checkisomd5`。
@@ -42,11 +42,11 @@ LUKS2 的全盘安装页。
 [上一候选报告](VALIDATION-45.20261127.1.md)。`45.20261127.2` 补齐资源后，又在
 原桌面 schemas 的严格编译处发现重复 XML 元素，未生成 ISO，见
 [第二候选报告](VALIDATION-45.20261127.2.md)。`.3` 加入已复现并修复的 schemas
-临时重建，已通过[真实 Go/RPM 严格检查与 ISO compose](https://github.com/Fedora-DDE-Remix/ISO-Build/actions/runs/45981240945/job/140445377978)，
+临时重建，已通过[真实 Go/RPM 严格检查与 ISO compose](https://github.com/Fedora-Remix-DDE/ISO-Build/actions/runs/45981240945/job/140445377978)，
 以及真实 Live 桌面和同 Live 账户配置，但加密安装收尾发现目标挂载泄漏到系统服务的
 mount namespace，详见[第三候选记录](VALIDATION-45.20261127.3.md)。`.4` 使用
 安装器 `0.3.0-0.3`，在整个安装会话开始时隔离挂载；现有和后启动服务隔离已通过
-[真实内核回归](https://github.com/Fedora-DDE-Remix/fedora-dde-installer/actions/runs/46001067422)。
+[真实内核回归](https://github.com/Fedora-Remix-DDE/fedora-dde-installer/actions/runs/46001067422)。
 `.4` 的 ISO compose 和下列九个后端驱动真实安装、无 ISO 硬盘启动及 DDM 图形登录
 场景现已全部通过，包括三个 LUKS2 场景的正常关闭映射和交互口令启动。原 run
 `46002723335` 仍保留总体 failure：其中八个 VM 通过，XFS 根、独立 home/swap
@@ -113,25 +113,22 @@ DNF 即使跳过缺失的组包并返回成功，也不能绕过这项检查。
 移除 Live 安装器时不会移除配置 RPM。构建检查实际 payload 的配置和 RPM 归属，
 Live 与硬盘启动测试再用 DNF 检查源确实处于启用状态。
 
-### LUKS2 加密安装
+### 0.4.0 安装器与容量策略
 
-新版配方包含 `cryptsetup` 和 Fedora 45 的 `systemd-udev`，后者提供
-`/usr/bin/systemd-cryptsetup` 与解锁 generator，配合安装器 0.3.0 的加密入口。
-ESP 与独立 `/boot` 保持明文；根和个人数据位于同一个 LUKS2 容器中，Btrfs 使用
-root/home 子卷，ext4/XFS 的 home 是根内目录。可选的磁盘 swap 使用同一口令的
-第二个 LUKS2 容器，并由 initramfs 与根分区一起解锁。默认 zram 仍保留，磁盘 swap
-作为额外的低优先级交换空间。开机交互输入口令解锁。加密模式仍不接受独立明文
-home、var 等其他数据挂载；不支持复用已有 LUKS、分离头、多 swap 容器或 LVM。
+新入口由 Live 用户运行 Qt，polkit 仅授权固定的 `/usr/libexec/fedora-dde-installer/session`。
+构建时核对 `anaconda-core-45.30-1.fc45` 和私有模块，排除旧写盘服务。安装由 Anaconda
+的 Live 源和 Boss 队列完成。旧制品的安装、加密和登录记录保留在下文，不能用于验收本次迁移。
 
-口令使用匿名 sealed memfd 传递，crypttab 使用 `none` 密钥文件字段并带
-`discard,x-initrd.attach`，目标系统不存放自动解锁密钥；加密设备的 fstab 条目
-带 `x-systemd.device-timeout=0`。小盘检查为每个 LUKS2 容器额外扣除 32 MiB
-加密头，再应用原有 12 GiB 内层根下限和 payload 实际占用。UEFI 启动链磁盘要求
-GPT，分区前检查 efivars；多系统安装可以显式保留现有 ESP 而不格式化，`/boot`
-仍由本系统独立创建和格式化。已有三个加密场景具有该镜像的真实安装与硬盘解锁
-启动报告；每次构建仍先运行 16 GB 加密 Btrfs 场景，成功后才运行其余八组。
-`.6` 新增的存储约束、ESP 保留和加密 swap 路径均由安装器单元测试覆盖，加密
-swap 尚未列入 VM 场景门禁。
+ESP 新建和复用至少 600 MiB。单独的 `/boot` 至少 2560 MiB。明文根可在 GRUB 支持时
+直接容纳启动文件。当前 Fedora GRUB 需要能读取 stage2，通常加密根需要另设未加密的
+`/boot`。根下限仍为 12288 MiB。仅三项下限合计已达 15448 MiB，所以十进制 16 GB
+用于明文根内 boot 测试。小盘加密门禁使用 16 GiB，并另核实际可用容量及镜像需求。
+
+构建容器会先用 RPM 中的模块和临时稀疏文件预演九组请求，禁止枚举和写入真实磁盘。
+自动验收先检查小盘加密场景，再检查其余八组。BIOS MBR 场景复用并格式化已有的
+2560 MiB 主分区作为 `/boot`，安装后和冷启动后均核对分区表。加密场景核对根与
+`/home` 实际使用的 LUKS 设备，独立加密卷也要通过密钥和挂载验证。
+验收要求下载的 ISO 匹配校验值和本次构建来源，Live 和磁盘系统中的构建信息保持一致。
 
 ### 默认壁纸与 Remix 标识
 
@@ -192,7 +189,7 @@ SHA-256，使用 OVMF UEFI 或 SeaBIOS、独立 sparse qcow2、QEMU 的本地 UN
 
 1. 从 ISO 自带 GRUB 启动，只在该次启动中追加串口控制台参数。小盘加密门禁选择介质自检启动项，验证自检输出 `PASS`。
 2. 正常登录 Live，检查 Enforcing 和真实 DDM 桌面会话。
-3. 调用 ISO 内安装器的完整后端流程，实际分区、复制、配置用户、部署引导并完成安装。
+3. 在带专用标识的一次性 QEMU 客体中向生产会话提交用户选择，核对预览后确认。记录目标实际挂载与 UUID。这条测试绕过 Qt 和桌面授权交互，Qt 另有离屏测试。
 4. 关机并移除 ISO，从同一个虚拟硬盘启动。
 5. 验证普通用户、wheel 权限、锁定的 root、Live 账户清理、可写根目录和 Enforcing。
 6. 新用户经 DDM 输入密码后，要求同一次启动内没有新增的目标用户 `dde-shell`
@@ -239,8 +236,8 @@ run ID 和完整 ISO artifact 名称；`scenario` 默认 `all`，也可选一组
 令总结果失败，不能据此认定正式验收通过。正常 compose 后的自动验收保持严格模式。
 
 每次 ISO 构建检出安装器 `main` 当时的最新提交。工作流使用这次检出的 SHA，
-并将其写入构建摘要和 `build-info.json`。工作流可以复用已登记的同一提交的 CI artifact，
-同时校验源提交和 ZIP SHA-256。其他提交从源码构建并运行 RPM 测试。Fedora 与 COPR
+并将其写入构建摘要和 `build-info.json`。每次从该提交构建 RPM，运行包内测试，核对二进制包和源码包的身份与摘要，
+并解包验证会话入口及分区请求。自动验收再比对 ISO 和安装器的两个提交。Fedora 与 COPR
 软件包取自构建时的软件源，实际版本记录在产物的 RPM manifest 中。
 
 本地构建使用可丢弃的构建 VM。将本仓库挂载到 `/workspace:ro`，将安装器 checkout
@@ -272,4 +269,4 @@ Release 尚待相应批准；现有成功结果不代替合并、发布审阅，
 - [Lorax livemedia-creator](https://weldr.io/lorax/livemedia-creator.html)
 - [Fedora 45 Lorax 源码](https://github.com/weldr/lorax/tree/f45-branch)
 - [维护者桌面安装说明](https://github.com/Fedora-DDE-Remix/Deepin-Desktop-Environment)
-- [Fedora Remix DDE 安装器](https://github.com/Fedora-DDE-Remix/fedora-dde-installer)
+- [Fedora Remix DDE 安装器](https://github.com/Fedora-Remix-DDE/fedora-dde-installer)

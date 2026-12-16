@@ -84,6 +84,8 @@ fi
 # Extract the critical binaries, underlying mountpoint directories and the
 # image's complete file-context database (including .bin/.local/substitutions).
 # Directory xattrs follow that persistent map, not mounted procfs/sysfs types.
+installer_files=$(python3 "$script_dir/check-installer.py" paths)
+mapfile -t installer_paths <<< "$installer_files"
 label_paths=$(python3 "$script_dir/check-selinux.py" paths)
 mapfile -t selinux_paths <<< "$label_paths"
 unsquashfs -xattrs -no-progress -d "$temporary/root" "$temporary/payload.img" \
@@ -112,9 +114,10 @@ unsquashfs -xattrs -no-progress -d "$temporary/root" "$temporary/payload.img" \
     usr/share/dsg/configs/overrides/org.deepin.dde.treeland \
     usr/share/dsg/configs/overrides/org.deepin.dde.appearance \
     usr/share/glib-2.0/schemas \
-    usr/share/applications/fedora-dde-installer.desktop \
+    "${installer_paths[@]}" \
     "${selinux_paths[@]}" \
     > "$report_dir/payload-extract.log"
+python3 "$script_dir/check-installer.py" "$temporary/root" "$report_dir/payload-files.txt"
 cmp "$temporary/plymouth-watermark.png" "$temporary/root/$watermark"
 cmp "$temporary/root/$watermark" "$temporary/root/usr/share/pixmaps/fedora-remix-logos/Fedora-Remix-Black-Blue.png"
 python3 "$script_dir/check-selinux.py" verify "$temporary/root" \
@@ -163,7 +166,6 @@ kmscon_lines = [line.strip() for line in kmscon_dropin.read_text().splitlines()
 assert kmscon_lines == ['[Unit]', 'After=kmsconvt@tty1.service',
                         'Conflicts=kmsconvt@tty1.service'], 'DDM does not reserve tty1 from kmscon'
 assert kmscon_dropin.stat().st_uid == 0 and not kmscon_dropin.stat().st_mode & 0o022, 'Unsafe DDM drop-in ownership or permissions'
-assert 'Exec=/usr/bin/fedora-dde-installer-launch' in regular('usr/share/applications/fedora-dde-installer.desktop').read_text()
 for name in ('20-grub.install', '50-dracut.install', '51-dracut-rescue.install'):
     hook = regular('usr/lib/kernel/install.d/' + name)
     assert hook.stat().st_size and hook.stat().st_mode & 0o111, f'Disabled kernel hook: {name}'
@@ -180,8 +182,8 @@ assert included == manifest.read_bytes(), 'The published manifest differs from t
 provenance = regular('usr/share/fedora-dde-remix/build-info.json').read_bytes()
 assert provenance == build_info.read_bytes(), 'The published build information differs from the payload'
 data = json.loads(provenance)
-expected = {'iso_repository': 'Fedora-DDE-Remix/ISO-Build',
-            'installer_repository': 'Fedora-DDE-Remix/fedora-dde-installer',
+expected = {'iso_repository': 'Fedora-Remix-DDE/ISO-Build',
+            'installer_repository': 'Fedora-Remix-DDE/fedora-dde-installer',
             'fedora_release': '45', 'architecture': 'x86_64', 'selinux': 'enforcing',
             'copr': 'mozixun/Fedora-DDE-Remix', 'desktop_group': 'dde-desktop',
             'desktop_source': 'copr', 'live_login': 'automatic', 'plymouth_theme': 'bgrt'}
@@ -207,9 +209,18 @@ for relative in ('usr/bin/systemd-cryptsetup',
         ['rpm', '--root', str(root), '--dbpath', '/usr/lib/sysimage/rpm',
          '-qf', '/' + relative, '--qf', '%{NAME}\n'], text=True).strip()
     assert provider == 'systemd-udev', f'Unexpected Fedora encryption component provider: {relative}: {provider}'
-names = {line.split('\t')[0] for line in included.decode().splitlines()}
+manifest_rows = included.decode().splitlines()
+for name in ('anaconda-core', 'anaconda-tui'):
+    assert f'{name}\t0:45.30-1.fc45\tx86_64' in manifest_rows, f'Unsupported {name} RPM'
+installer = data['installer_input']
+assert installer['mode'] == 'source-build' and installer['commit'] == data['installer_commit']
+nevra = subprocess.check_output(
+    ['rpm', '--root', str(root), '--dbpath', '/usr/lib/sysimage/rpm', '-q', 'fedora-dde-installer',
+     '--qf', '%{NAME}-%{EPOCHNUM}:%{VERSION}-%{RELEASE}.%{ARCH}'], text=True)
+assert nevra == installer['binary_rpm']['nevra'], 'Installed RPM differs from the tested installer'
+names = {line.split('\t')[0] for line in manifest_rows}
 required = {'dde-desktop-comps', 'ddm', 'dde-session', 'dde-shell', 'treeland',
-            'fedora-dde-installer', 'fedora-dde-remix-config', 'kernel-core',
+            'fedora-dde-installer', 'anaconda-core', 'anaconda-tui', 'fedora-dde-remix-config', 'kernel-core',
             'alsa-firmware', 'alsa-sof-firmware', 'alsa-tools-firmware', 'alsa-ucm',
             'cirrus-audio-firmware', 'intel-audio-firmware', 'intel-vsc-firmware', 'microcode_ctl',
             'iwlwifi-dvm-firmware', 'iwlwifi-mld-firmware', 'iwlwifi-mvm-firmware',

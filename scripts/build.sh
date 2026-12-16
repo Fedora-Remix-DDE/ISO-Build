@@ -39,86 +39,21 @@ fi
 iso_ref=$(git -c safe.directory=/workspace -C /workspace rev-parse HEAD)
 export INSTALLER_REF FEDORA_RELEASE TARGET_ARCH CONFIG_VERSION iso_ref
 
-# The workflow checks the pinned archive digest and Actions run before making
-# this directory available read-only. No credentials enter this container.
-installer_input_mode=$(python3 - <<'PY'
-import json, os, re, sys
-from pathlib import Path
+printf 'Building installer %s from source, including its RPM tests.\n' "$INSTALLER_REF"
+dnf -y install cmake gcc-c++ ninja-build cpio
+installer_top=/work/installer-rpmbuild
+mkdir -p "$installer_top"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
+git -c safe.directory=/installer -C /installer archive \
+    --format=tar --prefix=fedora-dde-installer-main/ "$INSTALLER_REF" |
+    gzip -n > "$installer_top/SOURCES/fedora-dde-installer-main.tar.gz"
+dnf -y builddep /installer/packaging/fedora-dde-installer.spec
+export CMAKE_BUILD_PARALLEL_LEVEL=2
+rpmbuild --define "_topdir $installer_top" --define '_smp_mflags -j2' \
+    -ba /installer/packaging/fedora-dde-installer.spec 2>&1 |
+    tee /output/logs/installer-rpmbuild.log
 
-marker = Path('/installer-rpms/verified-input.json')
-approved = {
-    'schema': 1,
-    'commit': 'bd06acc59908771c726b907d65c92bc84b9f807d',
-    'run_id': 46001067422,
-    'artifact_id': 15198317588,
-    'sha256': '4f74da31a87cc93bdd5285d4ce15fb6033f5683d77bb5e0ae670c4441778098f',
-}
-
-def unique_keys(pairs):
-    value = {}
-    for key, item in pairs:
-        if key in value:
-            raise ValueError('duplicate verification-marker field')
-        value[key] = item
-    return value
-
-try:
-    info = {'mode': 'source-build', 'commit': os.environ['INSTALLER_REF']}
-    if marker.is_symlink():
-        raise ValueError('verification marker must not be a symlink')
-    if marker.exists():
-        if not marker.is_file() or marker.stat().st_size > 4096:
-            raise ValueError('verification marker is not a small regular file')
-        value = json.loads(marker.read_text(), object_pairs_hook=unique_keys)
-        if (not isinstance(value, dict) or type(value.get('schema')) is not int
-                or value['schema'] != 1 or not isinstance(value.get('commit'), str)
-                or not re.fullmatch(r'[0-9a-f]{40}', value['commit'])):
-            raise ValueError('verification marker has an invalid schema or commit')
-        if value['commit'] != os.environ['INSTALLER_REF']:
-            info['fallback_reason'] = 'verified input belongs to another installer commit'
-        else:
-            if (value != approved or type(value.get('run_id')) is not int
-                    or type(value.get('artifact_id')) is not int):
-                raise ValueError('verification marker does not match the approved Actions artifact')
-            info = {'mode': 'verified-ci-rpms', **value}
-    else:
-        info['fallback_reason'] = 'no verified installer artifact was supplied'
-    Path('/work/installer-input.json').write_text(json.dumps(info, indent=2) + '\n')
-    print(info['mode'])
-except (OSError, ValueError) as error:
-    print(f'Invalid verified installer input: {error}', file=sys.stderr)
-    sys.exit(1)
-PY
-)
-
-if [[ $installer_input_mode == source-build ]]; then
-    printf 'Building installer %s from source, including its RPM tests.\n' "$INSTALLER_REF"
-    dnf -y install cmake gcc-c++ ninja-build
-    installer_top=/work/installer-rpmbuild
-    mkdir -p "$installer_top"/{BUILD,BUILDROOT,RPMS,SOURCES,SPECS,SRPMS}
-    git -c safe.directory=/installer -C /installer archive \
-        --format=tar --prefix=fedora-dde-installer-main/ "$INSTALLER_REF" |
-        gzip -n > "$installer_top/SOURCES/fedora-dde-installer-main.tar.gz"
-    dnf -y builddep /installer/packaging/fedora-dde-installer.spec
-    export CMAKE_BUILD_PARALLEL_LEVEL=2
-    rpmbuild --define "_topdir $installer_top" --define '_smp_mflags -j2' \
-        -ba /installer/packaging/fedora-dde-installer.spec 2>&1 |
-        tee /output/logs/installer-rpmbuild.log
-    installer_input_dir=$installer_top
-else
-    python3 - <<'PY'
-import json
-from pathlib import Path
-info = json.loads(Path('/work/installer-input.json').read_text())
-print(f'Reusing installer RPMs from verified Actions run {info["run_id"]}.')
-PY
-    installer_input_dir=/installer-rpms
-fi
-
-# Both branches must supply one matching binary/SRPM pair with valid RPM
-# digests. The archive provenance authenticates CI inputs; those RPMs need not
-# carry a COPR signing key. Never disable payload/header digest checks.
-python3 - "$installer_input_dir" <<'PY'
+# Validate the binary and matching SRPM produced from this checkout.
+python3 - "$installer_top" <<'PY'
 import hashlib, json, os, shutil, subprocess, sys
 from pathlib import Path
 
@@ -164,11 +99,10 @@ def inspect(path, expected, source):
 
 try:
     info_path = Path('/work/installer-input.json')
-    info = json.loads(info_path.read_text())
+    info = {'mode': 'source-build', 'commit': os.environ['INSTALLER_REF']}
     root = Path(sys.argv[1]).resolve(strict=True)
-    reuse = info['mode'] == 'verified-ci-rpms'
-    binary_root = root if reuse else root / 'RPMS' / os.environ['TARGET_ARCH']
-    source_root = root if reuse else root / 'SRPMS'
+    binary_root = root / 'RPMS' / os.environ['TARGET_ARCH']
+    source_root = root / 'SRPMS'
     binary = one_rpm(binary_root, 'fedora-dde-installer-[0-9]*.x86_64.rpm', root)
     source = one_rpm(source_root, 'fedora-dde-installer-[0-9]*.src.rpm', root)
     expected = run('rpmspec', '--query', '--srpm', '--qf',
@@ -176,8 +110,6 @@ try:
                    '/installer/packaging/fedora-dde-installer.spec').split('\t')
     if len(expected) != 4 or expected[0] != 'fedora-dde-installer':
         raise ValueError('cannot determine the pinned installer spec identity')
-    if reuse and expected[2] != '0.3.0':
-        raise ValueError('the approved installer artifact must match version 0.3.0')
     binary_info = inspect(binary, expected, False)
     source_info = inspect(source, expected, True)
     if binary_info['source_rpm'] != source.name:
@@ -192,13 +124,24 @@ except (OSError, ValueError, KeyError) as error:
     sys.exit(1)
 PY
 
+# Exercise the packaged modules and the same requests used by the VM gate.
+# No installer process is launched and the storage fixture forbids disk commits.
+staging=$(mktemp -d /work/installer-test.XXXXXXXX)
+(
+    cd "$staging"
+    rpm2cpio /work/rpms/fedora-dde-installer-[0-9]*.x86_64.rpm | cpio -id --quiet
+    python3 -B /workspace/scripts/check-installer.py "$staging"
+    PYTHONPATH="/installer/tests:$staging/usr/libexec/fedora-dde-installer" \
+        python3 -B /workspace/scripts/test-installer-plans.py
+) 2>&1 | tee /output/logs/installer-preflight.log
+
 python3 - <<'PY'
 import datetime, json, os
 from pathlib import Path
 data = {
-    'iso_repository': 'Fedora-DDE-Remix/ISO-Build',
+    'iso_repository': 'Fedora-Remix-DDE/ISO-Build',
     'iso_commit': os.environ['iso_ref'],
-    'installer_repository': 'Fedora-DDE-Remix/fedora-dde-installer',
+    'installer_repository': 'Fedora-Remix-DDE/fedora-dde-installer',
     'installer_commit': os.environ['INSTALLER_REF'],
     'fedora_release': os.environ['FEDORA_RELEASE'],
     'architecture': os.environ['TARGET_ARCH'],

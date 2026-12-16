@@ -3,6 +3,10 @@ name: Test ISO installation
 on:
   workflow_call:
     inputs:
+      installer-ref:
+        description: Exact installer checkout used by the parent compose job
+        required: true
+        type: string
       iso-run-id:
         description: Build workflow run containing the ISO artifact
         required: true
@@ -206,7 +210,7 @@ jobs:
                 echo 'The existing KVM device has no resolvable kvm group.' >&2
                 exit 1
               }
-              IFS=: read -r kvm_name unused kvm_gid unused <<< "$kvm_record"
+              IFS=: read -r kvm_name _ kvm_gid _ <<< "$kvm_record"
               if [[ "$kvm_name" != kvm || ! "$kvm_gid" =~ ^[1-9][0-9]*$ ]] || \
                  [[ "$(stat -c %g /dev/kvm)" != "$kvm_gid" ]]; then
                 echo '/dev/kvm is not owned by the resolved kvm group; refusing authorization.' >&2
@@ -243,11 +247,11 @@ jobs:
         env:
           ISO_RUN_ID: ${{ needs.matrix.outputs.iso_run_id }}
           ISO_ARTIFACT_NAME: ${{ needs.matrix.outputs.iso_artifact_name }}
+          EXPECTED_INSTALLER: ${{ inputs.installer-ref }}
           EXPECTED_ISO_COMMIT: ${{ needs.matrix.outputs.iso_commit }}
           EXPECTED_ISO_SHA256: ${{ needs.matrix.outputs.iso_sha256 }}
         run: |
           set -euo pipefail
-          (cd artifacts/iso && sha256sum --check --strict CHECKSUM)
           python3 - <<'PY'
           import hashlib, json, os
           from pathlib import Path
@@ -255,19 +259,30 @@ jobs:
                     'iso_artifact_name': os.environ['ISO_ARTIFACT_NAME'],
                     'test_commit': os.environ['GITHUB_SHA'],
                     'test_run_id': os.environ['GITHUB_RUN_ID']}
-          info = json.loads(Path('artifacts/iso/build-info.json').read_text())
+          directory = Path('artifacts/iso')
+          images = list(directory.glob('*.iso'))
+          if len(images) != 1:
+              raise SystemExit('Expected exactly one composed ISO.')
+          with images[0].open('rb') as source:
+              actual_sha256 = hashlib.file_digest(source, 'sha256').hexdigest()
+          if (directory / 'CHECKSUM').read_text().splitlines() != [actual_sha256 + '  ' + images[0].name]:
+              raise SystemExit('CHECKSUM does not describe the exact ISO being booted.')
+          origin.update(iso_sha256=actual_sha256)
+          info = json.loads((directory / 'build-info.json').read_text())
           if info.get('selinux') != 'enforcing' or info.get('pam') != 'fedora':
               raise SystemExit('The VM gate requires the release Enforcing/Fedora PAM image.')
+          if origin['iso_run_id'] == origin['test_run_id']:
+              installer = os.environ['EXPECTED_INSTALLER']
+              if (not installer or info.get('installer_commit') != installer
+                      or info.get('iso_commit') != origin['test_commit']
+                      or info.get('iso_repository') != os.environ['GITHUB_REPOSITORY']):
+                  raise SystemExit('The downloaded ISO does not match this compose job.')
+              origin.update(installer_commit=installer, compose_identity_verified=True)
           expected_commit = os.environ['EXPECTED_ISO_COMMIT']
           expected_sha256 = os.environ['EXPECTED_ISO_SHA256']
           if expected_commit or expected_sha256:
               if not expected_commit or not expected_sha256 or info.get('iso_commit') != expected_commit:
                   raise SystemExit('The retest artifact does not match the pinned ISO source commit.')
-              images = list(Path('artifacts/iso').glob('*.iso'))
-              if len(images) != 1:
-                  raise SystemExit('The retest requires exactly one ISO.')
-              with images[0].open('rb') as source:
-                  actual_sha256 = hashlib.file_digest(source, 'sha256').hexdigest()
               if actual_sha256 != expected_sha256:
                   raise SystemExit('The retest ISO bytes differ from the pinned compose output.')
               origin.update(pinned_iso_commit=expected_commit, pinned_iso_sha256=expected_sha256,
@@ -303,7 +318,7 @@ jobs:
           sudo --non-interactive --user="#$runner_uid" --group="#$runner_gid" -- \
             /usr/bin/python3 - "$runner_uid" "$runner_gid" "$kvm_gid" "$PWD" \
             /usr/bin/python3 scripts/test-install-vm.py \
-            --iso "${images[0]}" \
+            --iso "${images[0]}" --build-info artifacts/iso/build-info.json \
             --work-dir "$RUNNER_TEMP/fedora-dde-install-vm" \
             --output-dir artifacts/vm/test --timeout 5400 \
             --scenario "$TEST_SCENARIO" \
