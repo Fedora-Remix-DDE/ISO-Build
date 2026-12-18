@@ -152,6 +152,23 @@ def properties(command):
     return dict(line.split("=", 1) for line in run(command).stdout.splitlines() if "=" in line)
 
 
+def locale_conf_value(path="/etc/locale.conf", name="LANG"):
+    """Read a systemd locale.conf assignment, accepting quoted values."""
+    value = None
+    for line in Path(path).read_text().splitlines():
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, raw = line.split("=", 1)
+        if key.strip() != name:
+            continue
+        raw = raw.strip()
+        if len(raw) >= 2 and raw[0] == raw[-1] and raw[0] in "\"'":
+            raw = raw[1:-1]
+        value = raw
+    return value
+
+
 def processes(*, probe=None):
     result = []
     for path in Path("/proc").iterdir():
@@ -425,7 +442,9 @@ def baseline(phase, expected_uuid=""):
         require(len(shadow) >= 2 and shadow[1].startswith(("!", "*")), "The installed root account is not locked.")
         require(socket.gethostname() == HOSTNAME, "Installed hostname mismatch.")
         require(Path("/etc/localtime").resolve() == Path("/usr/share/zoneinfo/Etc/UTC").resolve(), "Installed timezone mismatch.")
-        require("LANG=en_US.UTF-8" in Path("/etc/locale.conf").read_text(), "Installed locale mismatch.")
+        locale = locale_conf_value("/etc/locale.conf")
+        require(locale == "en_US.UTF-8",
+                f"Installed locale mismatch: expected en_US.UTF-8, found LANG={locale!r}.")
         require(not INSTALLER.exists() and not Path("/usr/bin/fedora-dde-installer").exists(),
                 "Live installer was not removed by the final task.")
         result.update(home=home, root_locked=True, liveuser_absent=True, hostname=socket.gethostname())

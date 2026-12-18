@@ -213,6 +213,22 @@ class SessionProbeRegression(unittest.TestCase):
         self.authorization.assert_not_called()
 
 
+class LocaleConfigRegression(unittest.TestCase):
+    def test_locale_conf_accepts_quoted_and_unquoted_systemd_values(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "locale.conf"
+            for content, expected in (
+                    ('LANG="en_US.UTF-8"\n', "en_US.UTF-8"),
+                    ("LANG=en_US.UTF-8\n", "en_US.UTF-8"),
+                    ("LANG='en_US.UTF-8'\n", "en_US.UTF-8"),
+                    ('# comment\nLANG="en_US.UTF-8"\nLC_TIME=C\n', "en_US.UTF-8"),
+                    ('LANG="C.UTF-8"\n', "C.UTF-8"),
+                    ('LC_TIME=C\n', None)):
+                with self.subTest(content=content):
+                    path.write_text(content)
+                    self.assertEqual(VM.locale_conf_value(path), expected)
+
+
 class ActualCommandTimeout(unittest.TestCase):
     def test_hung_child_is_killed_reaped_and_keeps_outer_timeout_process_group(self):
         children = []
