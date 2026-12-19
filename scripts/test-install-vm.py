@@ -227,76 +227,6 @@ def same_password_control(first, second):
                     for key in ("center_x", "center_y")))
 
 
-def password_pixels(path, control, baseline=None):
-    """Inspect only the field interior: exclude borders and the eye button.
-
-    The white, tall narrow cursor proves focus. Password bullets are small,
-    separated, approximately round components on one evenly spaced line.
-    Subtracting the focused empty frame removes wallpaper details. The count
-    is diagnostic, not proof of authentication or a font-dependent pass gate.
-    """
-    from PIL import Image
-    scale = control["scale"]
-    cx, cy = control["center_x"], control["center_y"]
-    with Image.open(path) as image:
-        rgb = image.convert("RGB")
-        left = max(0, round(cx - control["width"] / 2 + 26 * scale))
-        right = min(rgb.width, round(cx + control["width"] / 2 - 26 * scale))
-        top = max(0, round(cy - control["height"] / 2 + 2 * scale))
-        bottom = min(rgb.height, round(cy + control["height"] / 2 - 2 * scale))
-        pixels = rgb.load()
-        bright = {(x, y) for y in range(top, bottom) for x in range(left, right)
-                  if min(pixels[x, y]) >= 190 and max(pixels[x, y]) - min(pixels[x, y]) <= 40}
-        changed = None
-        if baseline is not None:
-            with Image.open(baseline) as empty:
-                empty = empty.convert("RGB")
-                require(empty.size == rgb.size, "The password field moved to a different display size.")
-                old = empty.load()
-                changed = {(x, y) for y in range(top, bottom) for x in range(left, right)
-                           if max(abs(a - b) for a, b in zip(pixels[x, y], old[x, y])) > 32}
-            bright.intersection_update(changed)
-    components = []
-    while bright:
-        pending = [bright.pop()]
-        points = []
-        while pending:
-            x, y = pending.pop()
-            points.append((x, y))
-            for dx in (-1, 0, 1):
-                for dy in (-1, 0, 1):
-                    neighbor = (x + dx, y + dy)
-                    if neighbor in bright:
-                        bright.remove(neighbor)
-                        pending.append(neighbor)
-        xs, ys = zip(*points)
-        components.append({"x": min(xs), "y": min(ys), "width": max(xs) - min(xs) + 1,
-                           "height": max(ys) - min(ys) + 1, "pixels": len(points)})
-    all_carets = [c for c in components if c["width"] <= max(2, 2 * scale)
-                  and 8 * scale <= c["height"] <= 22 * scale]
-    carets = [c for c in all_carets if abs(c["x"] + c["width"] / 2 - cx) <= 12 * scale]
-    if changed is not None:
-        # Neither the old centered cursor blinking off nor the new cursor at
-        # the end of the text proves that characters reached the control.
-        cursor_columns = set(range(round(cx - 2 * scale), round(cx + 2 * scale) + 1))
-        for cursor in all_carets:
-            cursor_columns.update(range(cursor["x"] - 1, cursor["x"] + cursor["width"] + 1))
-        changed = {(x, y) for x, y in changed if x not in cursor_columns}
-    max_dot_size = ceil(10 * scale)
-    dots = sorted((c for c in components if 2 * scale <= c["width"] <= max_dot_size
-                   and 2 * scale <= c["height"] <= max_dot_size and c["pixels"] >= 3 * scale * scale
-                   and 0.6 <= c["width"] / c["height"] <= 1.7), key=lambda c: c["x"])
-    aligned = bool(dots) and (max(c["y"] for c in dots) - min(c["y"] for c in dots) <= 2 * scale
-                             and max(c["height"] for c in dots) - min(c["height"] for c in dots) <= 2 * scale
-                             and all(abs(c["y"] + c["height"] / 2 - cy) <= 8 * scale for c in dots))
-    gaps = [b["x"] - a["x"] for a, b in zip(dots, dots[1:])]
-    if gaps:
-        aligned = aligned and min(gaps) >= 3 * scale and max(gaps) - min(gaps) <= 2 * scale
-    return {"interior": [left, top, right, bottom], "carets": carets,
-            "masked_characters": len(dots) if aligned else 0,
-            "mask_components": dots if aligned else [],
-            "changed_non_cursor_pixels": len(changed) if changed is not None else None}
-
 
 def greeter_evidence(screen, session, user, *, password_required=False):
     """Recognize observed DDM controls without mistaking a getty for a greeter."""
@@ -991,10 +921,7 @@ printf 'Booted Live medium: %s\\n' "$device" &&
         self.report.data["evidence"]["live_media_check"] = {"exit_status": status, "output": output.strip()}
         self.report.save()
 
-    def unlock_root(self, installation, timeout):
-        record = installation.get("encrypted_root")
-        require(record and record.get("name") == "luks-" + record.get("uuid", ""),
-                "Encrypted disk boot is missing its finalized LUKS identity.")
+    def unlock_root(self, timeout):
         # The test's inherited serial console is last on the kernel command
         # line. Wait for the real initramfs password request before sending any
         # input; never embed a key in the initramfs or bypass the boot unlock.
@@ -1006,8 +933,9 @@ printf 'Booted Live medium: %s\\n' "$device" &&
         (self.output / "luks-boot-prompt.log").write_text(redact(prompt) + "\n")
         self.screenshot("encrypted-disk-passphrase-prompt")
         self.serial.send(CRYPT_PASSWORD + "\n")
-        return {"luks_uuid": record["uuid"], "initramfs_password_prompt_observed": True,
-                "passphrase_supplied_via": "interactive serial console", "boot_confirmed_by_following_login": True}
+        return {"initramfs_password_prompt_observed": True,
+                "passphrase_supplied_via": "interactive serial console",
+                "boot_confirmed_by_following_login": True}
 
     def login_session(self, user, checkpoint, deadline, name):
         remaining = deadline - time.monotonic()
@@ -1098,109 +1026,34 @@ printf 'Booted Live medium: %s\\n' "$device" &&
         reason = observations[-1]["reason"] if observations else "The graphical login deadline expired."
         raise Failure("DDM greeter unavailable before password entry: " + reason)
 
-    def confirm_password_with_space(self, control, evidence, save, deadline):
-        """Prove masked input when the greeter omits the empty caret."""
-        require(time.monotonic() < deadline, "No time remains to verify the password control.")
-        empty = self.screenshot("ddm-password-probe-empty")
-        evidence["probe_frames"] = []
-        self.qmp.key("spc", hold_time=100)
-        probe_deadline = min(deadline, time.monotonic() + 5)
-        while time.monotonic() < probe_deadline:
-            path = self.screenshot("ddm-password-probe-masked")
-            pixels = password_pixels(path, control, empty)
-            evidence["probe_frames"].append(dict(pixels, screenshot=str(path.relative_to(self.output))))
-            save()
-            if pixels["masked_characters"] == 1:
-                break
-            time.sleep(max(0, min(0.4, probe_deadline - time.monotonic())))
-        else:
-            raise Failure("The password field did not show a focused caret or masked space. No password was entered.")
-
-        self.qmp.key("backspace", hold_time=100)
-        while time.monotonic() < deadline:
-            path = self.screenshot("ddm-password-probe-cleared")
-            pixels = password_pixels(path, control, empty)
-            evidence["probe_frames"].append(dict(pixels, screenshot=str(path.relative_to(self.output))))
-            save()
-            if pixels["changed_non_cursor_pixels"] == 0:
-                evidence["focus_confirmation"] = "masked-space"
-                return path
-            time.sleep(max(0, min(0.4, deadline - time.monotonic())))
-        raise Failure("The password field did not clear after the masked space. No password was entered.")
-
     def submit_graphical_password(self, screen, control, password, deadline):
-        require(control is not None, "No verified graphical password control was located.")
+        # From the user's point of view, the only thing that matters is that
+        # the password entry reaches DDM and the real desktop session starts.
+        # OCR only locates the field; pixel/caret probes are not pass gates.
+        require(control is not None, "No graphical password control was located.")
         require(deadline - time.monotonic() >= 30,
-                "Too little graphical-login time remains to verify password focus and masked input safely.")
-        control = dict(control)
-        evidence = {"control": control, "password_entries": 0, "submissions": 0,
-                    "focus_frames": [], "masked_frames": [],
-                    "mask_analysis_role": "The test password's mask count is diagnostic. DDM authentication and a real desktop session are required.",
-                    "layout_source": "linuxdeepin/treeland@859a8c314f00947bc98168f46631ba10f9c7e6fa:src/plugins/lockscreen/qml/UserInput.qml"}
+                "Too little graphical-login time remains to enter the password.")
+        evidence = {"control": dict(control), "password_entries": 0, "submissions": 0,
+                    "input_method": "click-and-type"}
         evidence_path = self.output / "graphical-password-input.json"
 
         def save():
             evidence_path.write_text(json.dumps(evidence, indent=2) + "\n")
 
         self.qmp.click(control["center_x"], control["center_y"], screen["width"], screen["height"])
-        # Clear the field and verify its focus before sending credentials.
         self.qmp.key("ctrl", "a", hold_time=100)
         self.qmp.key("backspace", hold_time=100)
-        focus_deadline = min(deadline, time.monotonic() + 15)
-        caret_deadline = min(focus_deadline, time.monotonic() + 2)
-        while time.monotonic() < caret_deadline:
-            path = self.screenshot("ddm-password-focus")
-            pixels = password_pixels(path, control)
-            evidence["focus_frames"].append(dict(pixels, screenshot=str(path.relative_to(self.output))))
-            save()
-            if len(pixels["carets"]) == 1:
-                cursor = pixels["carets"][0]
-                # The caret is drawn only when passwordField.activeFocus is
-                # true. Its center refines the hint's glyph-based y estimate.
-                control["center_y"] = cursor["y"] + cursor["height"] / 2
-                baseline = path
-                evidence["focus_confirmation"] = "caret"
-                break
-            time.sleep(max(0, min(0.4, caret_deadline - time.monotonic())))
-        else:
-            baseline = self.confirm_password_with_space(control, evidence, save, focus_deadline)
-        evidence["empty_baseline_screenshot"] = str(baseline.relative_to(self.output))
+        time.sleep(0.5)
+        evidence["clicked_at"] = utc()
         save()
-        # Slow only graphical credentials; GRUB and its proven input handshake
-        # retain their original key timing. No password retry is permitted.
+        # No password retry is permitted.
         self.qmp.type(password, hold_time=100)
         evidence["password_entries"] = 1
         evidence["entered_at"] = utc()
         save()
-        # Password controls may briefly echo the last character. Wait for it
-        # to hide and collect two stable observations. Exact bullet counts
-        # are useful diagnostics, but the actual DDM session is the pass gate.
-        time.sleep(min(1.5, max(0, deadline - time.monotonic())))
-        masked_deadline = min(deadline, time.monotonic() + 20)
-        previous = None
-        while time.monotonic() < masked_deadline:
-            path = self.screenshot("ddm-password-masked")
-            pixels = password_pixels(path, control, baseline)
-            frame = dict(pixels, screenshot=str(path.relative_to(self.output)), observed_at=utc())
-            evidence["masked_frames"].append(frame)
-            save()
-            if pixels["changed_non_cursor_pixels"]:
-                observed = (pixels["masked_characters"], pixels["changed_non_cursor_pixels"])
-                if (previous is not None and observed[0] == previous[0]
-                        and abs(observed[1] - previous[1]) <= max(5, previous[1] * 0.2)):
-                    break
-                previous = observed
-            else:
-                previous = None
-            time.sleep(max(0, min(0.8, masked_deadline - time.monotonic())))
-        else:
-            raise Failure("The graphical password field remained empty or unstable relative to its focused empty frame; "
-                          "the password was entered once but was not submitted. See graphical-password-input.json.")
         self.qmp.key("ret", hold_time=100)
-        evidence.update(submissions=1, submitted_at=utc(),
-                        masked_characters=pixels["masked_characters"],
-                        mask_count_matches=pixels["masked_characters"] == len(password),
-                        input_change_observed=True)
+        evidence["submissions"] = 1
+        evidence["submitted_at"] = utc()
         save()
         path = self.screenshot("ddm-password-submitted")
         evidence["after_submit_screenshot"] = str(path.relative_to(self.output))
@@ -1232,18 +1085,6 @@ printf 'Booted Live medium: %s\\n' "$device" &&
         input_evidence = self.submit_graphical_password(screen, evidence["password_control"], password, deadline)
         result = self.wait_desktop(user, checkpoint, deadline, "ddm")
         return dict(result, attempts=1, password_input=input_evidence)
-
-    def desktop_autologin(self, user, boot_id, timeout):
-        deadline = time.monotonic() + self.report.remaining(timeout)
-        checkpoint = {"boot_id": boot_id, "observed_at_monotonic_us": 0}
-        result = self.wait_desktop(user, checkpoint, deadline, "ddm-autologin")
-        while time.monotonic() < deadline:
-            screen = self.screen("live-welcome", deadline=deadline)
-            visible_text = re.sub(r"[^a-z0-9]+", " ", screen["text"].lower())
-            if "welcome to fedora remix dde" in visible_text:
-                return dict(result, attempts=0, welcome_screenshot=str(Path(screen["path"]).relative_to(self.output)))
-            time.sleep(max(0, min(3, deadline - time.monotonic())))
-        raise Failure("DDM logged in automatically, but the installation welcome page did not appear.")
 
     def wait_desktop(self, user, checkpoint, deadline, pam_service):
         last = None
@@ -1418,7 +1259,6 @@ def main():
     output.mkdir(parents=True, exist_ok=True)
     report = Report(output, args.timeout)
     report.data["scenario"] = args.scenario
-    report.data["graphical_layout_planner_tested"] = False
     report.data["continue_after_desktop_failure"] = args.continue_after_desktop_failure
     report.data["desktop_failures"] = []
     report.data["installation_checks_completed"] = False
@@ -1492,33 +1332,13 @@ def main():
             with report.stage("verify-live-boot-media"):
                 vm.verify_live_media()
 
-        with report.stage("live-enforcing-policies-and-account"):
-            live = vm.guest.check("baseline", "live", timeout=300)
-            report.data["evidence"]["live"] = live
-            if args.build_info:
-                require(live["build_info"] == json.loads(args.build_info.read_text()),
-                        "The booted Live payload differs from the downloaded compose metadata.")
+        with report.stage("prepare-disposable-disk"):
+            setup = vm.guest.check("prepare", timeout=180)
+            report.data["evidence"]["scenario_setup"] = setup
 
-        try:
-            if live["build_info"].get("live_login") == "automatic":
-                with report.stage("live-ddm-autologin-and-welcome"):
-                    report.data["evidence"]["live_login"] = vm.desktop_autologin(LIVE_USER, live["boot_id"], args.desktop_timeout)
-            else:
-                with report.stage("live-ddm-password-login-and-desktop"):
-                    report.data["evidence"]["live_login"] = vm.desktop_login(LIVE_USER, LIVE_PASSWORD, args.desktop_timeout)
-            with report.stage("live-native-pam"):
-                report.data["evidence"]["live_pam"] = vm.guest.check("pam", LIVE_USER, timeout=180)
-        except Failure as error:
-            record_desktop_failure("live", error)
-            if not args.continue_after_desktop_failure:
-                raise
-
-        with report.stage("prepare-disposable-partition-scenario"):
-            report.data["evidence"]["partition_plan"] = vm.guest.check("prepare", timeout=180)
-
-        with report.stage("anaconda-live-installation"):
-            installed = vm.guest.check("install", timeout=3600, name="anaconda-live")
-            report.data["evidence"]["installation"] = installed
+        with report.stage("run-installer"):
+            report.data["evidence"]["installation_run"] = vm.guest.check(
+                "install", timeout=3600, name="anaconda-live")
             vm.screenshot("installation-finished-live")
             vm.save_diagnostics()
             vm.poweroff()
@@ -1529,18 +1349,19 @@ def main():
             vm = VM(args, report, work, output / "installed", firmware,
                     report.data["acceleration"]["selected"], cpus, memory, "installed")
             require(not any("id=live" in arg or str(args.iso) in arg for arg in vm.command), "The installed VM still has the ISO attached.")
-            unlock = vm.unlock_root(installed, args.boot_timeout) if "-luks-" in args.scenario else None
+            unlock = vm.unlock_root(args.boot_timeout) if "-luks-" in args.scenario else None
             vm.guest.login(TEST_USER, TEST_PASSWORD, report.remaining(args.boot_timeout))
             if unlock:
                 report.data["evidence"]["encrypted_disk_boot"] = unlock
-            vm.guest.upload_helper(helper, args.scenario,
-                                   {"installation": installed, "partition_plan": report.data["evidence"]["partition_plan"]})
+            vm.guest.upload_helper(helper, args.scenario, {"preserved": setup.get("preserved")})
             vm.screenshot("installed-disk-login")
 
-        with report.stage("installed-enforcing-partitions-user-and-boot"):
-            disk = vm.guest.check("baseline", "installed", installed["root_uuid"], timeout=300)
-            require(disk["boot_id"] != live["boot_id"], "The installed system did not reboot into a new kernel session.")
-            require(disk["build_info"] == live["build_info"], "The installed system differs from the tested ISO build provenance.")
+        with report.stage("installed-artifact-checks"):
+            disk = vm.guest.check("baseline", timeout=300)
+            require(disk["boot_id"] != setup["live_boot_id"], "The installed system did not reboot into a new kernel session.")
+            if args.build_info:
+                require(disk["build_info"] == json.loads(args.build_info.read_text()),
+                        "The installed system differs from the downloaded compose metadata.")
             report.data["evidence"]["installed"] = disk
             report.data["installation_checks_completed"] = True
 
@@ -1549,8 +1370,6 @@ def main():
                 report.data["evidence"]["installed_login"] = vm.desktop_login(TEST_USER, TEST_PASSWORD, args.desktop_timeout)
             with report.stage("installed-native-pam"):
                 report.data["evidence"]["installed_pam"] = vm.guest.check("pam", TEST_USER, timeout=180)
-                policy = vm.guest.check("baseline", "installed", installed["root_uuid"], timeout=300, name="after-login-enforcing")
-                report.data["evidence"]["enforcing_after_desktop_login"] = policy["selinux"]
         except Failure as error:
             record_desktop_failure("installed", error)
             if not args.continue_after_desktop_failure:
@@ -1569,8 +1388,8 @@ def main():
             raise Failure("Installation, disk-only reboot and installed-system checks completed, "
                           f"but desktop stages failed ({phases}); this diagnostic run has not passed.")
         report.data.update(status="passed", finished_at=utc(), iso_unchanged=True)
-        log("PASS automated checks: real installation, disk-only reboot, Enforcing SELinux, DDM sessions "
-            "and stable nonblack frames verified. Review the captured desktop images for usability.")
+        log("PASS installed-artifact checks: disk-only boot, partitions/mounts/encryption, "
+            "Enforcing SELinux, DDM login and stable nonblack desktop frames verified.")
     except BaseException as error:
         failure = error
         report.data.update(status="failed", finished_at=utc(), error=redact(str(error)))

@@ -104,6 +104,17 @@ class StorageEvidenceRegression(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "VM disk"):
                     VM.encrypted_device(info)
 
+    def test_encrypted_mapper_alias_is_accepted_without_canonical_name(self):
+        info = {"source": "/dev/mapper/home", "fstype": "xfs", "uuid": INNER_UUID}
+        part = {"path": "/dev/vda4", "fstype": "crypto_LUKS", "uuid": LUKS_UUID}
+        node = {"fstype": "xfs", "children": [part]}
+        with mock.patch.object(VM, "run") as run:
+            run.return_value.stdout = json.dumps({"blockdevices": [node]})
+            result = VM.encrypted_device(info)
+        self.assertEqual(result["uuid"], LUKS_UUID)
+        self.assertEqual(result["device"], "/dev/vda4")
+        self.assertEqual(result["mapper"], "/dev/mapper/home")
+
     def test_wrong_partition_table_fails(self):
         with mock.patch.object(VM, "run") as run:
             run.return_value.stdout = "gpt\n"

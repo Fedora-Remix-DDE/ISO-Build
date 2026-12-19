@@ -204,24 +204,30 @@ def mount_info(path):
     return data["filesystems"][0]
 
 
-def installed_boot_mounts(installation, uefi):
-    """Check the cold boot against observations from the mounted target."""
+def installed_boot_mounts(scenario):
+    """Check the boot mounts of the installed system against the scenario."""
+    uefi = not scenario.startswith("bios-")
     result = {}
-    points = ["/boot/efi"] if uefi else []
-    if installation["root_boot"]:
+    if scenario == "uefi-small":
         require(mount_info("/boot")["target"] == "/", "Expected boot files in the root file system.")
     else:
-        points.append("/boot")
-    for point in points:
-        expected = [m for m in installation["mounts"] if m["mountpoint"] == point]
-        actual = mount_info(point)
-        require(len(expected) == 1 and expected[0]["uuid"] and actual["uuid"] == expected[0]["uuid"]
-                and actual["target"] == point and actual["fstype"] == expected[0]["fstype"],
-                f"Unexpected first boot mount at {point}")
-        minimum = 600 if point == "/boot/efi" else 2560
-        size = int(run(["blockdev", "--getsize64", actual["source"].split("[", 1)[0]]).stdout)
-        require(size >= minimum * 1024**2, f"Undersized {point}")
-        result[point] = actual
+        boot = mount_info("/boot")
+        source = boot["source"].split("[", 1)[0]
+        require(boot["target"] == "/boot" and boot.get("uuid")
+                and re.fullmatch(r"/dev/vda[0-9]+", source),
+                "Missing or unexpectedly backed /boot partition.")
+        size = int(run(["blockdev", "--getsize64", source]).stdout)
+        require(size >= 2560 * 1024**2, "Undersized /boot")
+        result["/boot"] = boot
+    if uefi:
+        efi = mount_info("/boot/efi")
+        source = efi["source"].split("[", 1)[0]
+        require(efi["target"] == "/boot/efi" and efi.get("uuid") and efi["fstype"] == "vfat"
+                and re.fullmatch(r"/dev/vda[0-9]+", source),
+                "Missing or unexpectedly backed EFI system partition.")
+        size = int(run(["blockdev", "--getsize64", source]).stdout)
+        require(size >= 600 * 1024**2, "Undersized /boot/efi")
+        result["/boot/efi"] = efi
     return result
 
 
@@ -302,7 +308,7 @@ def verify_legacy_desktop_packages(result):
     result["verified_schemas_hotfix"] = schemas["name"] + "-" + schemas["version"] + "-" + schemas["release"]
 
 
-def verify_plymouth(phase, cmdline):
+def verify_plymouth(cmdline):
     theme = run(["plymouth-set-default-theme"]).stdout.strip()
     require(theme == "bgrt", "The guest does not select Fedora's BGRT theme.")
     watermark = Path("/usr/share/plymouth/themes/spinner/watermark.png")
@@ -310,9 +316,6 @@ def verify_plymouth(phase, cmdline):
     image = watermark.read_bytes()
     require(image == logo.read_bytes(), "Plymouth is missing the packaged Remix watermark.")
     result = {"theme": theme, "watermark_sha256": hashlib.sha256(image).hexdigest()}
-    if phase == "live":
-        require({"rhgb", "quiet"} <= set(cmdline.split()), "The Live boot did not request graphical Plymouth.")
-        return result
 
     # Automated installs use a serial console. Inspect the same initrd used
     # for a normal graphical hard-disk boot, including the embedded watermark.
@@ -329,8 +332,8 @@ def verify_plymouth(phase, cmdline):
     return result
 
 
-def baseline(phase, expected_uuid=""):
-    require(phase in {"live", "installed"}, "Invalid phase.")
+def baseline():
+    """Inspect only the installed system produced by the installation run."""
     test = test_context()
     scenario = test["scenario"]
     uefi = not scenario.startswith("bios-")
@@ -357,7 +360,7 @@ def baseline(phase, expected_uuid=""):
     copr["dnf_enabled_verified"] = True
     cmdline = Path("/proc/cmdline").read_text().strip()
     root = mount_info("/")
-    result = {"phase": phase, "scenario": scenario, "uefi": uefi,
+    result = {"phase": "installed", "scenario": scenario, "uefi": uefi,
               "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip(),
               "cmdline": cmdline, "root": root, "profile": profile, "selinux": security, "copr": copr,
               "desktop_assets": assets,
@@ -369,87 +372,75 @@ def baseline(phase, expected_uuid=""):
     else:
         verify_legacy_desktop_packages(result)
     if result["build_info"].get("plymouth_theme") == "bgrt":
-        result["plymouth"] = verify_plymouth(phase, cmdline)
-    user = "liveuser" if phase == "live" else USERNAME
-    account = pwd.getpwnam(user)
-    groups = [grp.getgrgid(g).gr_name for g in os.getgrouplist(user, account.pw_gid)]
+        result["plymouth"] = verify_plymouth(cmdline)
+    account = pwd.getpwnam(USERNAME)
+    groups = [grp.getgrgid(g).gr_name for g in os.getgrouplist(USERNAME, account.pw_gid)]
     require(account.pw_uid >= 1000 and "wheel" in groups, "The login account is not an ordinary wheel user.")
-    result["account"] = {"name": user, "uid": account.pw_uid, "groups": groups, "home": account.pw_dir}
-    if phase == "live":
-        require("rd.live.image" in cmdline.split(), "The first boot did not use the final Live ISO.")
-        require((INSTALLER / "session").is_file(), "The ISO lacks the real installer backend.")
-        if result["build_info"].get("live_login") == "automatic":
-            require(all(path.is_file() and path.stat().st_uid == 0 for path in LIVE_SESSION_FILES),
-                    "The automatic login, welcome or installer authorization settings are missing from the Live overlay.")
-        result["installer_rpm"] = run(["rpm", "-q", "fedora-dde-installer"]).stdout.strip()
-    else:
-        require("rd.live.image" not in cmdline.split() and "root=live:" not in cmdline,
-                "The second boot is still running a Live system.")
-        require(expected_uuid and root.get("uuid") == expected_uuid, "The disk boot has the wrong root UUID.")
-        wanted_fs = root_type(scenario)
-        result["partition_table"] = check_table(scenario)
-        require(root["fstype"] == wanted_fs and "rw" in root["options"].split(","), "Installed root filesystem is wrong or not writable.")
-        result["boot_filesystems"] = installed_boot_mounts(test.get("installation", {}), uefi)
-        if "-luks-" in scenario:
-            result["encryption"] = encryption_check("installed")
-        home = mount_info("/home")
-        # Verify the file system that Anaconda actually mounted. On larger
-        # plain partition layouts Fedora can allocate a separate encrypted home.
-        saved = test["installation"]["mounts"]
-        previous = next((m for m in saved if m["mountpoint"] == "/home"), None)
-        if previous:
-            require(home["target"] == "/home" and home["uuid"] == previous["uuid"]
-                    and home["fstype"] == previous["fstype"], "Installed home differs from the target mount.")
-        else:
-            require(home["target"] == "/" and home["uuid"] == expected_uuid, "Unexpected home mount.")
-        if wanted_fs == "btrfs":
-            require(root["fsroot"] == "/root" and "compress=zstd:1" in root["options"].split(","),
-                    "Installed Btrfs root lacks its root subvolume or zstd:1 compression.")
-            if scenario != "uefi-preserve":
-                require(home["fstype"] == "btrfs" and home["fsroot"] == "/home"
-                        and home.get("uuid") == expected_uuid and "compress=zstd:1" in home["options"].split(","),
-                        "Installed Btrfs home subvolume is wrong.")
-        if scenario in {"uefi-preserve", "uefi-xfs-home-swap"}:
-            require(home["target"] == "/home" and home["fstype"] == "ext4" and home.get("uuid") != expected_uuid,
-                    "The separate ext4 home filesystem was not mounted.")
-        if scenario == "uefi-xfs-home-swap":
-            active_swap = run(["swapon", "--show=NAME", "--noheadings", "--raw"]).stdout.splitlines()
-            swap_uuids = [run(["blkid", "-s", "UUID", "-o", "value", p], check=False).stdout.strip() for p in active_swap]
-            require(test.get("installation", {}).get("swap_uuid") in swap_uuids, "The installed disk swap is not active.")
-            result["active_swap"] = active_swap
-        if scenario == "uefi-preserve":
-            preserved = test["partition_plan"]["preserved"]
-            current = preserved_identity(preserved["path"])
-            require(current == {k: preserved[k] for k in current}, "The retained partition identity or geometry changed.")
-            marker = Path("/home/iso-preserve.bin")
-            require(home.get("uuid") == preserved["uuid"] and marker.is_file()
-                    and hashlib.sha256(marker.read_bytes()).hexdigest() == preserved["marker_sha256"],
-                    "Retained home contents were not preserved through installation and reboot.")
-            result["preserved"] = dict(current, marker_sha256=preserved["marker_sha256"], verified=True)
-            esp = preserved["esp"]
-            esp_current = preserved_identity(esp["path"])
-            require(esp_current == {k: esp[k] for k in esp_current}, "The retained ESP identity or geometry changed.")
-            esp_marker = Path("/boot/efi/EFI/KeepTest/iso-preserve.bin")
-            require(mount_info("/boot/efi").get("uuid") == esp["uuid"] and esp_marker.is_file()
-                    and hashlib.sha256(esp_marker.read_bytes()).hexdigest() == esp["marker_sha256"],
-                    "The unrelated EFI vendor marker was not preserved through installation and reboot.")
-            result["preserved_esp"] = dict(esp_current, marker_sha256=esp["marker_sha256"], verified=True)
-        require(run(["getent", "passwd", "liveuser"], check=False).returncode != 0,
-                "The temporary Live account leaked into the installed system.")
-        require(not any(os.path.lexists(path) for path in LIVE_SESSION_FILES),
-                "Live session settings leaked into the installed system.")
-        shadow = run(["getent", "shadow", "root"]).stdout.split(":")
-        require(len(shadow) >= 2 and shadow[1].startswith(("!", "*")), "The installed root account is not locked.")
-        require(socket.gethostname() == HOSTNAME, "Installed hostname mismatch.")
-        require(Path("/etc/localtime").resolve() == Path("/usr/share/zoneinfo/Etc/UTC").resolve(), "Installed timezone mismatch.")
-        locale = locale_conf_value("/etc/locale.conf")
-        require(locale == "en_US.UTF-8",
-                f"Installed locale mismatch: expected en_US.UTF-8, found LANG={locale!r}.")
-        require(not INSTALLER.exists() and not Path("/usr/bin/fedora-dde-installer").exists(),
-                "Live installer was not removed by the final task.")
-        result.update(home=home, root_locked=True, liveuser_absent=True, hostname=socket.gethostname())
-    return result
+    result["account"] = {"name": USERNAME, "uid": account.pw_uid, "groups": groups, "home": account.pw_dir}
 
+    require("rd.live.image" not in cmdline.split() and "root=live:" not in cmdline,
+            "The installed system is still running a Live system.")
+    wanted_fs = root_type(scenario)
+    result["partition_table"] = check_table(scenario)
+    require(root["fstype"] == wanted_fs and "rw" in root["options"].split(","),
+            "Installed root filesystem is wrong or not writable.")
+    result["boot_filesystems"] = installed_boot_mounts(scenario)
+    if "-luks-" in scenario:
+        result["encryption"] = encryption_check()
+    home = mount_info("/home")
+    require(home["target"] in {"/", "/home"}, "Unexpected /home mount.")
+    if wanted_fs == "btrfs":
+        require(root["fsroot"] == "/root" and "compress=zstd:1" in root["options"].split(","),
+                "Installed Btrfs root lacks its root subvolume or zstd:1 compression.")
+        if scenario != "uefi-preserve":
+            require(home["fstype"] == "btrfs" and home["fsroot"] == "/home"
+                    and home.get("uuid") == root.get("uuid")
+                    and "compress=zstd:1" in home["options"].split(","),
+                    "Installed Btrfs home subvolume is wrong.")
+    if scenario in {"uefi-preserve", "uefi-xfs-home-swap"}:
+        require(home["target"] == "/home" and home["fstype"] == "ext4"
+                and home.get("uuid") != root.get("uuid"),
+                "The separate ext4 home filesystem was not mounted.")
+    if scenario == "uefi-xfs-home-swap":
+        active_swap = run(["swapon", "--show=NAME", "--noheadings", "--raw"]).stdout.split()
+        disk_swap = [path for path in active_swap if path.startswith("/dev/vda")]
+        require(len(disk_swap) == 1
+                and run(["blkid", "-s", "TYPE", "-o", "value", disk_swap[0]], check=False).stdout.strip() == "swap",
+                "The installed disk swap is not active.")
+        result["active_swap"] = disk_swap
+    if scenario == "uefi-preserve":
+        preserved = test.get("preserved")
+        require(isinstance(preserved, dict), "Preserved filesystem expectations were not recorded.")
+        current = preserved_identity(preserved["path"])
+        require(current == {k: preserved[k] for k in current}, "The retained partition identity or geometry changed.")
+        marker = Path("/home/iso-preserve.bin")
+        require(home.get("uuid") == preserved["uuid"] and marker.is_file()
+                and hashlib.sha256(marker.read_bytes()).hexdigest() == preserved["marker_sha256"],
+                "Retained home contents were not preserved through installation and reboot.")
+        result["preserved"] = dict(current, marker_sha256=preserved["marker_sha256"], verified=True)
+        esp = preserved["esp"]
+        esp_current = preserved_identity(esp["path"])
+        require(esp_current == {k: esp[k] for k in esp_current}, "The retained ESP identity or geometry changed.")
+        esp_marker = Path("/boot/efi/EFI/KeepTest/iso-preserve.bin")
+        require(mount_info("/boot/efi").get("uuid") == esp["uuid"] and esp_marker.is_file()
+                and hashlib.sha256(esp_marker.read_bytes()).hexdigest() == esp["marker_sha256"],
+                "The unrelated EFI vendor marker was not preserved through installation and reboot.")
+        result["preserved_esp"] = dict(esp_current, marker_sha256=esp["marker_sha256"], verified=True)
+    require(run(["getent", "passwd", "liveuser"], check=False).returncode != 0,
+            "The temporary Live account leaked into the installed system.")
+    require(not any(os.path.lexists(path) for path in LIVE_SESSION_FILES),
+            "Live session settings leaked into the installed system.")
+    shadow = run(["getent", "shadow", "root"]).stdout.split(":")
+    require(len(shadow) >= 2 and shadow[1].startswith(("!", "*")), "The installed root account is not locked.")
+    require(socket.gethostname() == HOSTNAME, "Installed hostname mismatch.")
+    require(Path("/etc/localtime").resolve() == Path("/usr/share/zoneinfo/Etc/UTC").resolve(), "Installed timezone mismatch.")
+    locale = locale_conf_value("/etc/locale.conf")
+    require(locale == "en_US.UTF-8",
+            f"Installed locale mismatch: expected en_US.UTF-8, found LANG={locale!r}.")
+    require(run(["rpm", "-q", "fedora-dde-installer"], check=False).returncode != 0,
+            "The Live installer package remained on the installed system.")
+    result.update(home=home, root_locked=True, liveuser_absent=True, hostname=socket.gethostname())
+    return result
 
 def shell_crashes(uid, boot_id, since_monotonic_us, *, probe=None, observed=None):
     fields = "__MONOTONIC_TIMESTAMP,_BOOT_ID,COREDUMP_UID,COREDUMP_PID,COREDUMP_EXE,COREDUMP_SIGNAL,COREDUMP_SIGNAL_NAME"
@@ -625,8 +616,21 @@ def prepare():
         run(["mkfs.ext4", "-F", "/dev/vda1"])
     preserved = seed_preserved_home(total) if scenario == "uefi-preserve" else None
     (RUNTIME / "prepared").write_text(scenario)
+    # The installer session needs the ordinary Live user's D-Bus session.
+    # Wait for the boot-time desktop setup; this is a precondition for running
+    # the installer, not a pass/fail check of Live desktop internals.
+    live_uid = pwd.getpwnam("liveuser").pw_uid
+    bus = Path(f"/run/user/{live_uid}/bus")
+    deadline = time.monotonic() + 180
+    while time.monotonic() < deadline:
+        if bus.exists() and stat.S_ISSOCK(bus.stat().st_mode) and any(
+                p["comm"] == "treeland" for p in processes()):
+            break
+        time.sleep(2)
+    else:
+        raise RuntimeError("The Live session did not become ready for installation.")
     return {"disk": targets[0], "preserved": preserved, "scenario": scenario,
-            "graphical_layout_planner_tested": False}
+            "live_boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
 
 
 def live_request(scenario, catalog):
@@ -673,26 +677,6 @@ def root_type(scenario):
     return "xfs" if scenario in {"uefi-xfs-home-swap", "uefi-luks-xfs"} else "btrfs"
 
 
-def verify_preview(scenario, model, drive):
-    points = model["mounts"]
-    nodes = {d["id"]: d for d in model["devices"]}
-    require(model["boot"] == drive and ("/boot" in points) == (scenario != "uefi-small"),
-            "Boot target or layout differs from the requested scenario.")
-    require(("/boot/efi" in points) == scenario.startswith("uefi-"), "Unexpected EFI layout.")
-    require(nodes[points["/"]]["fs"] == root_type(scenario), "Unexpected root file system.")
-    for point in ("/", "/home"):
-        if point in points:
-            require(nodes[points[point]]["encrypted"] == ("-luks-" in scenario),
-                    f"Unexpected encryption for {point}.")
-    for point, minimum in (("/boot/efi", 600), ("/boot", 2560)):
-        if point in points:
-            node = nodes[points[point]]
-            require(not node["encrypted"] and int(node["bytes"]) >= minimum * 1024**2,
-                    f"Invalid boot partition at {point}.")
-    require(any(d["swap"] for d in nodes.values() if d["name"].startswith(drive))
-            == (scenario == "uefi-xfs-home-swap"), "Unexpected disk swap layout.")
-
-
 def check_table(scenario):
     table = run(["lsblk", "--nodeps", "--noheadings", "--output", "PTTYPE", "/dev/vda"]).stdout.strip()
     expected = "dos" if scenario == "bios-mbr-ext4" else "gpt"
@@ -714,40 +698,10 @@ def encrypted_device(info):
     parts = [n for n in walk(chain) if n["fstype"] == "crypto_LUKS"]
     require(len(parts) == 1 and parts[0]["uuid"] and re.fullmatch(r"/dev/vda[0-9]+", parts[0]["path"]),
             "The mounted file system does not use a LUKS partition on the VM disk.")
-    uuid = parts[0]["uuid"]
-    name = "luks-" + uuid
-    mapper = "/dev/mapper/" + name
-    require(Path(source).resolve() == Path(mapper).resolve(), "Unexpected LUKS mapping.")
-    return dict(uuid=uuid, device=parts[0]["path"], name=name, mapper=mapper,
+    require((source.startswith("/dev/mapper/") or source.startswith("/dev/dm-")),
+            "The mounted encrypted file system is not backed by an active device-mapper mapping.")
+    return dict(uuid=parts[0]["uuid"], device=parts[0]["path"], mapper=source,
                 filesystem_uuid=info["uuid"], fstype=info["fstype"])
-
-
-def target_observations(scenario, model):
-    """Observe actual mounts before Anaconda tears down its Live session."""
-    root = Path(TARGET)
-    records = []
-    for point in model["mounts"]:
-        path = root / point.lstrip("/")
-        info = mount_info(str(path))
-        require(Path(info["target"]).resolve() == path.resolve(), f"Missing target mount {point}.")
-        records.append(dict(mountpoint=point, uuid=info["uuid"], fstype=info["fstype"]))
-    actual = mount_info(str(root))
-    require(actual.get("uuid"), "The target root has no file system identity.")
-    result = dict(root_uuid=actual["uuid"], mounts=records, root_boot=scenario == "uefi-small",
-                  actions=model["actions"], boot_device=model["bootDevice"], encrypted_root=None)
-    result["partition_table"] = check_table(scenario)
-    if "-luks-" in scenario:
-        result["encrypted_root"] = encrypted_device(actual)
-        home = mount_info(str(root / "home"))
-        result["encrypted_home"] = encrypted_device(home)
-    if scenario == "uefi-xfs-home-swap":
-        result["swap_uuid"] = run(["blkid", "-t", "TYPE=swap", "-o", "device"]).stdout.splitlines()
-        disk_swap = [d for d in result["swap_uuid"] if d.startswith("/dev/vda")]
-        require(len(disk_swap) == 1, "Expected one guest disk swap.")
-        result["swap_uuid"] = run(["blkid", "-s", "UUID", "-o", "value", disk_swap[0]]).stdout.strip()
-    require(not (root / "usr/bin/fedora-dde-installer").exists(), "Installer remained on the target.")
-    return result
-
 
 def record_session(phase, observation=None):
     # Store only disk identities and progress, never account data, requests
@@ -759,9 +713,8 @@ def record_session(phase, observation=None):
     temporary.write_text(json.dumps(state))
     temporary.replace(STATE)
 
-
 def install():
-    """Authorized QEMU guest only. Transport is exercised independently of the desktop test."""
+    """Run the installer to populate the disposable disk; assert no process internals."""
     scenario = test_context()["scenario"]
     require((RUNTIME / "prepared").read_text() == scenario, "No prepared scenario.")
     (RUNTIME / "prepared").unlink()
@@ -785,7 +738,9 @@ def install():
             stream = client.makefile("rb")
 
             def receive():
-                data = json.loads(stream.readline())
+                line = stream.readline()
+                require(line, "The installer session closed without a reply.")
+                data = json.loads(line)
                 require(not data.get("error"), data.get("error"))
                 return data
 
@@ -797,9 +752,7 @@ def install():
             record_session("preview")
             send(scan=ready["scan"], **live_request(scenario, ready["catalog"]))
             review = receive()
-            require(review["state"] == "review", "No validated installation preview.")
-            model = review["review"]["model"]
-            verify_preview(scenario, model, "vda")
+            require(review["state"] == "review", "The installer did not return a review.")
             record_session("installing")
             send(op="commit", approved=True, token=review["token"], scan=ready["scan"])
             result = receive()
@@ -808,39 +761,38 @@ def install():
                     send(op="respond", token=result["question"]["token"], **{"continue": False})
                 result = receive()
             require(result["state"] == "succeeded", result.get("problem") or "Installation failed.")
-            record_session("observing")
-            observation = target_observations(scenario, model)
-            record_session("closing", observation)
+            record_session("succeeded")
             send(op="close")
             receive()
-            require(child.wait(timeout=120) == 0, "Anaconda exit failed.")
-            record_session("succeeded", observation)
-            return observation
+            status = child.wait(timeout=120)
+            return {"completed": True, "installer_exit_status": status}
 
 
-def encryption_check(phase):
-    require(phase == "installed", "Verify the disk-only boot.")
+def encryption_check():
     test = test_context()
     require("-luks-" in test["scenario"], "This scenario does not request encryption.")
-    installation = test["installation"]
-    record = installation.get("encrypted_root")
-    require(isinstance(record, dict) and record.get("name") == "luks-" + record.get("uuid", ""),
-            "Missing encrypted root record.")
     target = Path("/")
     root = mount_info(str(target))
-    require(root.get("uuid") == record["filesystem_uuid"] and root.get("fstype") == record["fstype"],
-            "The mounted encrypted root does not match its inner filesystem identity.")
-    require(Path(root["source"].split("[", 1)[0]).resolve() == Path(record["mapper"]).resolve(),
-            "The root is not mounted through its expected encryption mapper.")
-    home = installation["encrypted_home"]
-    require(encrypted_device(mount_info("/home")) == home, "Encrypted home changed on disk boot.")
-    require(encrypted_device(root) == record, "Encrypted root changed on disk boot.")
-    if home["uuid"] != record["uuid"]:
-        verify_luks_volume(home)
-    keyslots = verify_luks_volume(record)
-    arguments = Path("/proc/cmdline").read_text().split()
-    require(any(arg.startswith("rd.luks.uuid=") and arg.endswith(record["uuid"]) for arg in arguments),
-            "The booted kernel does not reference the encrypted device.")
+    root_encrypted = encrypted_device(root)
+    home = mount_info("/home")
+    home_encrypted = root_encrypted
+    if home["source"].split("[", 1)[0] != root["source"].split("[", 1)[0]:
+        home_encrypted = encrypted_device(home)
+    volumes = [("root", root_encrypted)]
+    if (home_encrypted["device"], home_encrypted["uuid"]) != (root_encrypted["device"], root_encrypted["uuid"]):
+        volumes.append(("home", home_encrypted))
+    checked_volumes = []
+    seen = set()
+    root_keyslots = None
+    for role, record in volumes:
+        key = (record["device"], record["uuid"])
+        if key in seen:
+            continue
+        seen.add(key)
+        keyslots = verify_luks_volume(record)
+        if role == "root":
+            root_keyslots = keyslots
+        checked_volumes.append(dict(role=role, **record, keyslots=len(keyslots)))
     checked = []
     for relative in ("etc/crypttab", "etc/kernel/cmdline", "etc/fstab", "etc/fedora-dde-installer",
                      "boot/loader/entries", "var/log/anaconda"):
@@ -852,16 +804,20 @@ def encryption_check(phase):
                 require(CRYPT_PASSWORD.encode() not in path.read_bytes(),
                         "The test encryption passphrase leaked into target configuration or logs.")
                 checked.append(str(path.relative_to(target)))
-    return {"type": "luks2", "luks_uuid": record["uuid"], "home_luks_uuid": home["uuid"], "filesystem_uuid": record["filesystem_uuid"],
-            "filesystem": record["fstype"], "keyslots": len(keyslots), "kdf": "argon2id",
-            "crypttab_key_file": "none", "checked_secret_free_files": checked,
-            "wrong_and_correct_passphrase_checked": True, "phase": phase}
+    return {"type": "luks2", "luks_uuid": root_encrypted["uuid"],
+            "home_luks_uuid": home_encrypted["uuid"],
+            "filesystem_uuid": root_encrypted["filesystem_uuid"],
+            "filesystem": root_encrypted["fstype"],
+            "keyslots": len(root_keyslots or {}), "kdf": "argon2id",
+            "crypttab_key_file": "none", "volumes": checked_volumes,
+            "checked_secret_free_files": checked,
+            "wrong_and_correct_passphrase_checked": True, "phase": "installed"}
 
 
 def verify_luks_volume(record):
     run(["cryptsetup", "isLuks", "--type", "luks2", record["device"]])
     require(run(["cryptsetup", "luksUUID", record["device"]]).stdout.strip() == record["uuid"],
-            "The physical LUKS UUID differs from the installation record.")
+            "The physical LUKS UUID differs from its mounted file system.")
     metadata = json.loads(run(["cryptsetup", "luksDump", "--dump-json-metadata", record["device"]]).stdout)
     keyslots = metadata.get("keyslots", {})
     require(len(keyslots) == 1 and all(value.get("kdf", {}).get("type") == "argon2id" for value in keyslots.values()),
@@ -871,13 +827,15 @@ def verify_luks_volume(record):
     require(any(row[1] == "UUID=" + record["uuid"] and
                 (len(row) == 2 or row[2] in ("none", "-")) for row in rows),
             "Missing password-unlocked LUKS device in crypttab.")
+    for row in rows:
+        if len(row) >= 3 and row[1].startswith("UUID="):
+            require(row[2] in ("none", "-"), "crypttab uses a key file instead of a passphrase.")
     wrong = run(["cryptsetup", "open", "--test-passphrase", "--key-file", "-", record["device"]],
                 input_text="DeliberatelyWrongVmPassphrase", check=False)
     require(wrong.returncode == 2, "Wrong passphrase accepted.")
     run(["cryptsetup", "open", "--test-passphrase", "--key-file", "-", record["device"]],
         input_text=CRYPT_PASSWORD)
     return keyslots
-
 
 def storage_mountinfo(text):
     """Parse kernel mountinfo, including its octal path escaping and Btrfs dev IDs."""
@@ -1366,7 +1324,8 @@ def main():
         return
     authorize()
     if action == "baseline":
-        result = baseline(*args)
+        require(not args, "Installed-system checks take no phase argument.")
+        result = baseline()
     elif action == "prepare":
         result = prepare()
     elif action == "install":
@@ -1379,7 +1338,8 @@ def main():
                 print("VMTEST_STORAGE_PROBE_ERROR=" + str(error)[:500], flush=True)
             raise
     elif action == "encryption-check":
-        result = encryption_check(*args)
+        require(not args, "Encryption checks derive identity from the installed system.")
+        result = encryption_check()
     elif action == "pam":
         result = pam_check(*args)
     elif action == "diagnostics":

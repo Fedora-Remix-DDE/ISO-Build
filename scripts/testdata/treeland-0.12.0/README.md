@@ -14,9 +14,10 @@ artifact. Neither image was cropped, recolored or otherwise edited.
 Both show the Live User greeter with an empty password field and its caret.
 The actual field occupies approximately x=708..927, y=480..510 at 1280×800;
 the phrase “Please enter password” beneath it is explanatory text, not the
-field itself. The old controller clicked the OCR word “password” in that
-phrase. The regression checks the corrected field center and confirms that
-neither recorded frame contains entered password bullets.
+field itself. The old controller clicked the OCR word “password” in that phrase. These frames
+are retained as historical evidence for the OCR field geometry; the current
+controller locates the field, clicks it, types the password once and leaves the
+real DDM/Wayland session as the pass gate rather than classifying pixels.
 
 The layout reference is
 [Treeland 0.12.0 UserInput.qml at commit 859a8c314f00947bc98168f46631ba10f9c7e6fa](https://github.com/linuxdeepin/treeland/blob/859a8c314f00947bc98168f46631ba10f9c7e6fa/src/plugins/lockscreen/qml/UserInput.qml):
@@ -24,9 +25,6 @@ The layout reference is
 a 16-pixel top margin, and the 1×18 cursor is drawn only while the field has
 active focus.
 
-Run `python3 scripts/test-vm-login.py` with Pillow installed. The suite also
-creates small synthetic glyph patterns in a temporary directory to exercise
-background subtraction, blinking cursors and different mask shapes. Those
-canvases are unit-test inputs, not screenshots or evidence that a VM logged
-in. Final acceptance still requires the real DDM authentication, matching
-user Wayland and `dde-shell` session, crash checks and stable visible desktop.
+Run `python3 scripts/test-vm-login.py`. OCR and click/type paths are tested with
+mocked QMP; final acceptance still requires real DDM authentication, matching
+user Wayland and `dde-shell` session, crash checks and a stable visible desktop.

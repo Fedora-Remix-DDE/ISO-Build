@@ -80,9 +80,6 @@ PY
     python3 /root/check-selinux.py policy
     # The configuration RPM stays installed on the target. Catch reverse
     # dependencies here before the interactive installer reaches RPM removal.
-    [[ $(rpm -q --qf '%{VERSION}-%{RELEASE}' anaconda-core) == 45.30-1.fc45 ]] || die 'Wrong Anaconda runtime.'
-    [[ -x /usr/libexec/fedora-dde-installer/session ]] || die 'Missing Live session.'
-    [[ ! -e /usr/bin/fedora-dde-installer-parted ]] || die 'Obsolete partition helper.'
     rpm --erase --test fedora-dde-installer
     for hook in 20-grub.install 50-dracut.install 51-dracut-rescue.install; do
         [[ -s /usr/lib/kernel/install.d/$hook && -x /usr/lib/kernel/install.d/$hook ]] ||

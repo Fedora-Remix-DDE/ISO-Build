@@ -1,28 +1,24 @@
 #!/usr/bin/env python3
 """Non-VM regressions for greeter focus, one-shot input and serial deadlines.
 
-Run with python3 scripts/test-vm-login.py (requires Pillow). The two PNG
-fixtures are unmodified real failed-run frames. Generated glyph canvases test
-the local pixel classifier only; they are not evidence of a working desktop.
+Run with python3 scripts/test-vm-login.py. OCR and click/type paths are tested
+with mocked QMP; the real pass gate remains DDM authentication and a real
+Wayland desktop session in the VM.
 """
 
 import importlib.util
 import json
 from pathlib import Path
-import shutil
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest import mock
-
-from PIL import Image, ImageDraw
 
 
 ROOT = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("vm_controller", ROOT / "test-install-vm.py")
 VM = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VM)
-FIXTURES = ROOT / "testdata" / "treeland-0.12.0"
 WORDS = [
     {"text": "Live", "left": 753, "top": 433, "width": 57, "height": 23},
     {"text": "User", "left": 820, "top": 434, "width": 65, "height": 22},
@@ -53,8 +49,6 @@ class LoginRegression(unittest.TestCase):
         self.clock = Clock()
         self.enterContext(mock.patch.object(VM.time, "monotonic", self.clock.monotonic))
         self.enterContext(mock.patch.object(VM.time, "sleep", self.clock.sleep))
-        self.baseline = self.output / "real-empty.png"
-        shutil.copyfile(FIXTURES / "008-ddm-login-03.png", self.baseline)
         self.control = VM.password_control(SCREEN)
 
     def instance(self):
@@ -63,48 +57,6 @@ class LoginRegression(unittest.TestCase):
         vm.qmp = mock.Mock()
         vm.guest = mock.Mock()
         return vm
-
-    def canvas(self, name, *, characters=0, round_glyphs=True, wallpaper=False, caret=True):
-        image = Image.new("RGB", (1280, 800), (0, 0, 0))
-        draw = ImageDraw.Draw(image)
-        if wallpaper:
-            # Static bright details inside the field would resemble bullets
-            # without the actual focused-empty-frame subtraction.
-            for x in range(744, 781, 6):
-                draw.ellipse((x, 490, x + 3, 493), fill=(240, 240, 240))
-        for index in range(characters):
-            x = 790 + index * 7
-            if round_glyphs:
-                draw.ellipse((x, 492, x + 3, 495), fill=(255, 255, 255))
-            else:
-                draw.rectangle((x, 492, x + 5, 493), fill=(255, 255, 255))
-        if caret:
-            x = 850 if characters else 818
-            draw.line((x, 487, x, 501), fill=(255, 255, 255))
-        # The real eye icon and field edges are outside the text ROI.
-        draw.ellipse((905, 490, 912, 497), outline=(255, 255, 255))
-        draw.rectangle((708, 480, 927, 510), outline=(255, 255, 255))
-        path = self.output / name
-        image.save(path)
-        return path
-
-    def test_real_frames_have_empty_focused_field_not_hint_input(self):
-        expected = {
-            "008-ddm-login-03.png": "3a6a7bbe585bc69291a90ed80cd1ee865ca5b6006c93c32c87e6142bc880193a",
-            "009-failure-or-final-state.png": "5d33f4468f3c342fc1168eefc8319ee00f9185043c4be95d470f1258d6dd9c7b",
-        }
-        self.assertTrue(708 < self.control["center_x"] < 927)
-        self.assertTrue(480 < self.control["center_y"] < 510)
-        self.assertLess(self.control["center_y"], WORDS[-1]["top"])
-        for name, digest in expected.items():
-            with self.subTest(name=name):
-                path = FIXTURES / name
-                self.assertEqual(VM.sha256(path), digest)
-                pixels = VM.password_pixels(path, self.control)
-                self.assertEqual(pixels["masked_characters"], 0)
-                self.assertEqual([(c["x"], c["y"], c["width"], c["height"]) for c in pixels["carets"]],
-                                 [(818, 487, 1, 15)])
-                self.assertEqual(VM.password_pixels(path, self.control, path)["changed_non_cursor_pixels"], 0)
 
     def test_hint_fragment_is_not_an_in_field_placeholder(self):
         screen = dict(SCREEN, words=[WORDS[-1]])
@@ -137,96 +89,28 @@ class LoginRegression(unittest.TestCase):
         for text in ("localhost login:", "Started service Starting service Reached target"):
             self.assertFalse(VM.greeter_evidence(dict(SCREEN, text=text), session, VM.LIVE_USER)["ready"])
 
-    def test_background_eye_border_and_blink_do_not_count_as_typed_password(self):
-        baseline = self.canvas("synthetic-background.png", wallpaper=True)
-        blink = self.canvas("synthetic-blink.png", wallpaper=True, caret=False)
-        pixels = VM.password_pixels(blink, self.control, baseline)
-        self.assertEqual(pixels["changed_non_cursor_pixels"], 0)
-        self.assertEqual(pixels["masked_characters"], 0)
-        typed = self.canvas("synthetic-bullets.png", wallpaper=True, characters=8)
-        pixels = VM.password_pixels(typed, self.control, baseline)
-        self.assertEqual(pixels["masked_characters"], 8)
-        self.assertGreater(pixels["changed_non_cursor_pixels"], 0)
-
     def test_control_requires_two_stable_observations(self):
         vm = self.instance()
         vm.login_session = mock.Mock(return_value={"treeland": [{"pid": 1}], "ready": False, "ddm_sessions": [],
                                                   "probe_complete": True, "crash_check_complete": True})
-        vm.screen = mock.Mock(return_value=dict(SCREEN, path=str(self.baseline)))
+        vm.screen = mock.Mock(return_value=dict(SCREEN, path=str(self.output / "screen.png")))
         vm.wait_greeter(VM.LIVE_USER, 200, "test-greeter", checkpoint=CHECKPOINT, before_password=True)
         records = json.loads((self.output / "test-greeter-gate.json").read_text())
         self.assertEqual([r["control_stable"] for r in records], [False, True])
 
-    def test_one_slow_entry_and_one_submit_after_stable_input(self):
+    def test_password_is_clicked_typed_and_submitted_once_without_pixel_probes(self):
         vm = self.instance()
-        partial = self.canvas("synthetic-incomplete-mask.png", characters=7)
-        masked = self.canvas("synthetic-complete-mask.png", characters=8)
-        vm.screenshot = mock.Mock(side_effect=[self.baseline, partial, masked, masked, masked])
+        shot = self.output / "ddm-password-submitted.png"
+        vm.screenshot = mock.Mock(return_value=shot)
         result = vm.submit_graphical_password(SCREEN, self.control, VM.LIVE_PASSWORD, 200)
+        vm.qmp.click.assert_called_once()
         vm.qmp.type.assert_called_once_with(VM.LIVE_PASSWORD, hold_time=100)
         self.assertEqual(sum(c.args == ("ret",) for c in vm.qmp.key.call_args_list), 1)
-        self.assertEqual(len(result["masked_frames"]), 3)
+        self.assertEqual(result["password_entries"], 1)
         self.assertEqual(result["submissions"], 1)
-        self.assertTrue(result["mask_count_matches"])
-
-    def test_mask_shape_is_diagnostic_not_an_authentication_gate(self):
-        vm = self.instance()
-        different_font = self.canvas("synthetic-wide-glyphs.png", characters=8, round_glyphs=False)
-        vm.screenshot = mock.Mock(side_effect=[self.baseline, different_font, different_font, different_font])
-        result = vm.submit_graphical_password(SCREEN, self.control, VM.LIVE_PASSWORD, 200)
-        self.assertFalse(result["mask_count_matches"])
-        self.assertEqual(result["submissions"], 1)
-
-    def test_unchanged_empty_input_is_never_submitted_or_retyped(self):
-        vm = self.instance()
-        vm.screenshot = mock.Mock(return_value=self.baseline)
-        with self.assertRaisesRegex(VM.Failure, "remained empty or unstable"):
-            vm.submit_graphical_password(SCREEN, self.control, VM.LIVE_PASSWORD, 200)
-        self.assertEqual(vm.qmp.type.call_count, 1)
-        self.assertFalse(any(c.args == ("ret",) for c in vm.qmp.key.call_args_list))
+        self.assertEqual(result["input_method"], "click-and-type")
         evidence = json.loads((self.output / "graphical-password-input.json").read_text())
-        self.assertEqual(evidence["password_entries"], 1)
-        self.assertEqual(evidence["submissions"], 0)
-
-    def test_no_focus_prevents_any_password_entry(self):
-        vm = self.instance()
-        vm.screenshot = mock.Mock(return_value=self.canvas("synthetic-no-focus.png", caret=False))
-        with self.assertRaisesRegex(VM.Failure, "No password was entered"):
-            vm.submit_graphical_password(SCREEN, self.control, VM.LIVE_PASSWORD, 200)
-        vm.qmp.type.assert_not_called()
-
-    def test_masked_space_confirms_focus_when_empty_caret_is_missing(self):
-        vm = self.instance()
-        empty = self.canvas("empty-without-caret.png", caret=False)
-        space = self.output / "scaled-masked-space.png"
-        with Image.open(empty) as image:
-            ImageDraw.Draw(image).ellipse((814, 489, 822, 497), fill=(255, 255, 255))
-            image.save(space)
-        scale = 94 / 115
-        control = dict(self.control, scale=scale, width=220 * scale, height=30 * scale)
-        masked = self.canvas("test-password-mask.png", characters=8)
-        frames = {"ddm-password-probe-masked": space,
-                  "ddm-password-masked": masked, "ddm-password-submitted": masked}
-        vm.screenshot = mock.Mock(side_effect=lambda name: frames.get(name, empty))
-        result = vm.submit_graphical_password(SCREEN, control, VM.LIVE_PASSWORD, 200)
-        self.assertEqual(result["focus_confirmation"], "masked-space")
-        self.assertEqual(result["empty_baseline_screenshot"], empty.name)
-        vm.qmp.assert_has_calls([mock.call.key("spc", hold_time=100),
-                                 mock.call.key("backspace", hold_time=100),
-                                 mock.call.type(VM.LIVE_PASSWORD, hold_time=100)])
-        vm.qmp.type.assert_called_once_with(VM.LIVE_PASSWORD, hold_time=100)
-        self.assertEqual(result["submissions"], 1)
-
-    def test_uncleared_masked_space_prevents_password_entry(self):
-        vm = self.instance()
-        empty = self.canvas("empty-without-caret.png", caret=False)
-        space = self.canvas("masked-space.png", characters=1, caret=False)
-        vm.screenshot = mock.Mock(side_effect=lambda name: space if name in
-                                  ("ddm-password-probe-masked", "ddm-password-probe-cleared") else empty)
-        with self.assertRaisesRegex(VM.Failure, "did not clear after the masked space"):
-            vm.submit_graphical_password(SCREEN, self.control, VM.LIVE_PASSWORD, 200)
-        vm.qmp.type.assert_not_called()
-        self.assertFalse(any(c.args == ("ret",) for c in vm.qmp.key.call_args_list))
+        self.assertEqual(evidence["submissions"], 1)
 
     def test_password_submission_alone_cannot_pass_login(self):
         vm = self.instance()

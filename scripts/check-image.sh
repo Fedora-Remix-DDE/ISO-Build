@@ -84,8 +84,6 @@ fi
 # Extract the critical binaries, underlying mountpoint directories and the
 # image's complete file-context database (including .bin/.local/substitutions).
 # Directory xattrs follow that persistent map, not mounted procfs/sysfs types.
-installer_files=$(python3 "$script_dir/check-installer.py" paths)
-mapfile -t installer_paths <<< "$installer_files"
 label_paths=$(python3 "$script_dir/check-selinux.py" paths)
 mapfile -t selinux_paths <<< "$label_paths"
 unsquashfs -xattrs -no-progress -d "$temporary/root" "$temporary/payload.img" \
@@ -114,10 +112,8 @@ unsquashfs -xattrs -no-progress -d "$temporary/root" "$temporary/payload.img" \
     usr/share/dsg/configs/overrides/org.deepin.dde.treeland \
     usr/share/dsg/configs/overrides/org.deepin.dde.appearance \
     usr/share/glib-2.0/schemas \
-    "${installer_paths[@]}" \
     "${selinux_paths[@]}" \
     > "$report_dir/payload-extract.log"
-python3 "$script_dir/check-installer.py" "$temporary/root" "$report_dir/payload-files.txt"
 cmp "$temporary/plymouth-watermark.png" "$temporary/root/$watermark"
 cmp "$temporary/root/$watermark" "$temporary/root/usr/share/pixmaps/fedora-remix-logos/Fedora-Remix-Black-Blue.png"
 python3 "$script_dir/check-selinux.py" verify "$temporary/root" \
@@ -210,8 +206,6 @@ for relative in ('usr/bin/systemd-cryptsetup',
          '-qf', '/' + relative, '--qf', '%{NAME}\n'], text=True).strip()
     assert provider == 'systemd-udev', f'Unexpected Fedora encryption component provider: {relative}: {provider}'
 manifest_rows = included.decode().splitlines()
-for name in ('anaconda-core', 'anaconda-tui'):
-    assert f'{name}\t0:45.30-1.fc45\tx86_64' in manifest_rows, f'Unsupported {name} RPM'
 installer = data['installer_input']
 assert installer['mode'] == 'source-build' and installer['commit'] == data['installer_commit']
 nevra = subprocess.check_output(

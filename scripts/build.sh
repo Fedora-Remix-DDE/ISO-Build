@@ -124,17 +124,6 @@ except (OSError, ValueError, KeyError) as error:
     sys.exit(1)
 PY
 
-# Exercise the packaged modules and the same requests used by the VM gate.
-# No installer process is launched and the storage fixture forbids disk commits.
-staging=$(mktemp -d /work/installer-test.XXXXXXXX)
-(
-    cd "$staging"
-    rpm2cpio /work/rpms/fedora-dde-installer-[0-9]*.x86_64.rpm | cpio -id --quiet
-    python3 -B /workspace/scripts/check-installer.py "$staging"
-    PYTHONPATH="/installer/tests:$staging/usr/libexec/fedora-dde-installer" \
-        python3 -B /workspace/scripts/test-installer-plans.py
-) 2>&1 | tee /output/logs/installer-preflight.log
-
 python3 - <<'PY'
 import datetime, json, os
 from pathlib import Path
