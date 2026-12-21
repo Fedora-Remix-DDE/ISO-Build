@@ -9,7 +9,9 @@ Wayland desktop session in the VM.
 import importlib.util
 import json
 from pathlib import Path
+import shutil
 import tempfile
+import time
 from types import SimpleNamespace
 import unittest
 from unittest import mock
@@ -19,6 +21,7 @@ ROOT = Path(__file__).resolve().parent
 SPEC = importlib.util.spec_from_file_location("vm_controller", ROOT / "test-install-vm.py")
 VM = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(VM)
+FIXTURES = ROOT / "testdata" / "treeland-0.12.0"
 WORDS = [
     {"text": "Live", "left": 753, "top": 433, "width": 57, "height": 23},
     {"text": "User", "left": 820, "top": 434, "width": 65, "height": 22},
@@ -175,6 +178,34 @@ class LoginRegression(unittest.TestCase):
         with mock.patch.object(VM.uuid, "uuid4", return_value=SimpleNamespace(hex="abcdef123456")):
             self.assertEqual(guest.run("true", "budget", timeout=10), (0, "command output"))
         self.assertEqual(durations, [10, 7])
+
+    def test_real_greeter_fixture_is_read_after_ocr_upscaling(self):
+        if not shutil.which("tesseract"):
+            self.skipTest("tesseract is not installed")
+        work = self.output / "work"
+        snapshots = self.output / "snapshots"
+        work.mkdir()
+        snapshots.mkdir()
+        for relative, expected_x in (("treeland-0.12.0/008-ddm-login-03.png", 818.5),
+                                     ("treeland-0.12.5/003-ddm-login-01.png", 779.0)):
+            with self.subTest(fixture=relative):
+                fixture = snapshots / Path(relative).name
+                shutil.copyfile(ROOT / "testdata" / relative, fixture)
+                vm = object.__new__(VM.VM)
+                vm.output = self.output
+                vm.work = work
+                vm.snapshots = snapshots
+                vm.phase = "test"
+                vm.counter = 0
+                vm.report = SimpleNamespace(deadline=time.monotonic() + 60)
+                vm.screenshot = mock.Mock(return_value=fixture)
+                screen = vm.screen()
+                control = VM.password_control(screen)
+                self.assertIsNotNone(control)
+                self.assertEqual(control["anchor"], "treeland-0.12.0-password-hint")
+                self.assertAlmostEqual(control["center_x"], expected_x, delta=3.0)
+                self.assertIn("Please enter password", screen["text"])
+                self.assertEqual(list(work.iterdir()), [])
 
     def test_default_key_timing_is_unchanged(self):
         qmp = object.__new__(VM.QMP)

@@ -815,48 +815,72 @@ class VM:
         image = path.read_bytes()
         require(image.startswith(b"\x89PNG\r\n\x1a\n"), "QMP did not produce a PNG screenshot.")
         width, height = struct.unpack(">II", image[16:24])
-        # Tesseract explicitly requests OpenMP threads internally. A thread
-        # limit, not only OMP_NUM_THREADS, prevents OCR competing with all VM
-        # vCPUs. Retry one transient timeout within the caller's same deadline.
-        environment = dict(os.environ, OMP_THREAD_LIMIT="1", OMP_NUM_THREADS="1")
-        for attempt in (1, 2):
-            remaining = deadline - time.monotonic()
-            require(remaining > 0, "The screen OCR deadline expired; no graphical controls were accepted.")
-            timeout = min(30, remaining)
-            started = time.monotonic()
-            event = {"started_at": utc(), "screenshot": path.name, "attempt": attempt,
-                     "timeout_seconds": round(timeout, 3), "omp_thread_limit": 1, "omp_num_threads": 1}
-            try:
-                value = command(["tesseract", str(path), "stdout", "--psm", "11", "tsv"],
-                                timeout=timeout, env=environment).stdout
-            except subprocess.TimeoutExpired as error:
-                event.update(status="timeout", elapsed_seconds=round(time.monotonic() - started, 3))
-                with (self.output / "ocr-events.jsonl").open("a") as events:
-                    events.write(json.dumps(event) + "\n")
-                if not name:
-                    shutil.copyfile(path, self.snapshots / f"{self.counter:03d}-ocr-timeout.png")
-                log(f"Host OCR timeout on {path.name}, attempt {attempt}/2; no partial OCR output was accepted.")
-                if attempt == 2 or time.monotonic() >= deadline:
-                    raise Failure("Host screen OCR timed out within its bounded attempts/deadline; "
-                                  "see ocr-events.jsonl and the retained screenshot.") from error
-            else:
-                event.update(status="completed", elapsed_seconds=round(time.monotonic() - started, 3))
-                with (self.output / "ocr-events.jsonl").open("a") as events:
-                    events.write(json.dumps(event) + "\n")
-                break
-        words = []
-        for line in value.splitlines()[1:]:
-            fields = line.split("\t", 11)
-            if len(fields) == 12 and fields[11].strip():
+        # The Treeland password hint is tiny, low-contrast and anti-aliased.
+        # Tesseract's layout/thresholding can lose it depending on unrelated
+        # pixels (for example the clock digits). Upscaling first makes the
+        # hint reliably readable; coordinates are scaled back for QMP input.
+        ocr_scale = 2 if width <= 1600 else 1
+        ocr_path = path
+        ocr_temporary = None
+        try:
+            if ocr_scale > 1:
+                from PIL import Image
+                ocr_temporary = self.work / f"ocr-{uuid.uuid4().hex}.png"
+                with Image.open(path) as source:
+                    resample = getattr(Image, "Resampling", Image).LANCZOS
+                    source.resize((source.width * ocr_scale, source.height * ocr_scale),
+                                  resample).save(ocr_temporary)
+                ocr_path = ocr_temporary
+            # Tesseract explicitly requests OpenMP threads internally. A thread
+            # limit, not only OMP_NUM_THREADS, prevents OCR competing with all VM
+            # vCPUs. Retry one transient timeout within the caller's same deadline.
+            environment = dict(os.environ, OMP_THREAD_LIMIT="1", OMP_NUM_THREADS="1")
+            for attempt in (1, 2):
+                remaining = deadline - time.monotonic()
+                require(remaining > 0, "The screen OCR deadline expired; no graphical controls were accepted.")
+                timeout = min(30, remaining)
+                started = time.monotonic()
+                event = {"started_at": utc(), "screenshot": path.name, "attempt": attempt,
+                         "ocr_scale": ocr_scale, "timeout_seconds": round(timeout, 3),
+                         "omp_thread_limit": 1, "omp_num_threads": 1}
                 try:
-                    words.append({"text": fields[11], "left": int(fields[6]), "top": int(fields[7]),
-                                  "width": int(fields[8]), "height": int(fields[9]), "confidence": float(fields[10])})
-                except ValueError:
-                    pass
-        text = " ".join(w["text"] for w in words)
-        if name:
-            path.with_suffix(".txt").write_text(redact(text) + "\n")
-        return {"path": str(path), "width": width, "height": height, "words": words, "text": text}
+                    value = command(["tesseract", str(ocr_path), "stdout", "--psm", "11", "tsv"],
+                                    timeout=timeout, env=environment).stdout
+                except subprocess.TimeoutExpired as error:
+                    event.update(status="timeout", elapsed_seconds=round(time.monotonic() - started, 3))
+                    with (self.output / "ocr-events.jsonl").open("a") as events:
+                        events.write(json.dumps(event) + "\n")
+                    if not name:
+                        shutil.copyfile(path, self.snapshots / f"{self.counter:03d}-ocr-timeout.png")
+                    log(f"Host OCR timeout on {path.name}, attempt {attempt}/2; no partial OCR output was accepted.")
+                    if attempt == 2 or time.monotonic() >= deadline:
+                        raise Failure("Host screen OCR timed out within its bounded attempts/deadline; "
+                                      "see ocr-events.jsonl and the retained screenshot.") from error
+                else:
+                    event.update(status="completed", elapsed_seconds=round(time.monotonic() - started, 3))
+                    with (self.output / "ocr-events.jsonl").open("a") as events:
+                        events.write(json.dumps(event) + "\n")
+                    break
+            words = []
+            for line in value.splitlines()[1:]:
+                fields = line.split("\t", 11)
+                if len(fields) == 12 and fields[11].strip():
+                    try:
+                        words.append({"text": fields[11],
+                                      "left": round(int(fields[6]) / ocr_scale),
+                                      "top": round(int(fields[7]) / ocr_scale),
+                                      "width": max(1, round(int(fields[8]) / ocr_scale)),
+                                      "height": max(1, round(int(fields[9]) / ocr_scale)),
+                                      "confidence": float(fields[10])})
+                    except ValueError:
+                        pass
+            text = " ".join(w["text"] for w in words)
+            if name:
+                path.with_suffix(".txt").write_text(redact(text) + "\n")
+            return {"path": str(path), "width": width, "height": height, "words": words, "text": text}
+        finally:
+            if ocr_temporary is not None:
+                ocr_temporary.unlink(missing_ok=True)
 
     def boot_live(self, grub, timeout):
         deadline = time.monotonic() + self.report.remaining(timeout)
@@ -990,7 +1014,10 @@ printf 'Booted Live medium: %s\\n' "$device" &&
         previous_control = None
         stable_since = None
         while time.monotonic() < deadline:
-            session = self.login_session(user, checkpoint, deadline, f"{name}-session")
+            try:
+                session = self.login_session(user, checkpoint, deadline, f"{name}-session")
+            except GraphicalLoginDeadline:
+                break
             if before_password:
                 require(not session["ready"] and not session.get("ddm_sessions"),
                         "A graphical user session appeared before password entry (unexpected autologin).")
