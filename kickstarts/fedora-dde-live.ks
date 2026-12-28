@@ -59,6 +59,8 @@ policycoreutils
 libselinux-utils
 selinux-policy-targeted
 zram-generator-defaults
+tuned
+tuned-ppd
 systemd-udev
 tar
 rsync
